@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"cyapi-go/internal/sourcecheck"
@@ -46,7 +47,11 @@ type Evidence struct {
 	E             int               `json:"e"`
 	U             int               `json:"u"`
 	Unsupported   int               `json:"unsupported"`
+	OfficialHosts int               `json:"officialHosts,omitempty"`
+	ThirdParty    int               `json:"thirdPartyHosts,omitempty"`
+	AvgElapsedMS  int64             `json:"avgElapsedMs,omitempty"`
 	Songs         map[string]string `json:"songs"`
+	elapsedSum    int64
 }
 
 func Evaluate(r sourcecheck.Report, platform string, p Policy, now time.Time) ([]Evidence, error) {
@@ -94,6 +99,20 @@ func Evaluate(r sourcecheck.Report, platform string, p Policy, now time.Time) ([
 			if s.ExpectedDurationMS != nil && x.Resource.DurationMS != nil && x.Resource.Assessment == "no_short_duration_detected" {
 				e.V++
 			}
+			host := strings.ToLower(strings.TrimSpace(x.Resource.FinalHost))
+			if host == "" {
+				host = strings.ToLower(strings.TrimSpace(x.Resource.Host))
+			}
+			if host != "" {
+				if isOfficialAudioHost(host) {
+					e.OfficialHosts++
+				} else {
+					e.ThirdParty++
+				}
+			}
+			if x.ElapsedMS > 0 {
+				e.elapsedSum += x.ElapsedMS
+			}
 		case sourcecheck.ProbeLimited(x) && outcome != sourcecheck.OutcomeRecognized:
 			kind = "E"
 			e.E++
@@ -113,25 +132,49 @@ func Evaluate(r sourcecheck.Report, platform string, p Policy, now time.Time) ([
 		if len(e.Songs) != e.N {
 			return nil, fmt.Errorf("missing sample results")
 		}
+		if e.P > 0 && e.elapsedSum > 0 {
+			e.AvgElapsedMS = e.elapsedSum / int64(e.P)
+		}
 		out = append(out, *e)
 	}
 	sort.Slice(out, func(i, j int) bool {
-		a, b := out[i], out[j]
-		if a.P != b.P {
-			return a.P > b.P
-		}
-		if a.V != b.V {
-			return a.V > b.V
-		}
-		if a.E != b.E {
-			return a.E < b.E
-		}
-		if a.Target.Path != b.Target.Path {
-			return a.Target.Path < b.Target.Path
-		}
-		return a.Target.SHA256 < b.Target.SHA256
+		return evidenceBetter(out[i], out[j])
 	})
 	return out, nil
+}
+
+func evidenceBetter(a, b Evidence) bool {
+	if a.P != b.P {
+		return a.P > b.P
+	}
+	if a.V != b.V {
+		return a.V > b.V
+	}
+	if a.OfficialHosts != b.OfficialHosts {
+		return a.OfficialHosts > b.OfficialHosts
+	}
+	if a.E != b.E {
+		return a.E < b.E
+	}
+	if (a.AvgElapsedMS > 0) != (b.AvgElapsedMS > 0) {
+		return a.AvgElapsedMS > 0
+	}
+	if a.AvgElapsedMS > 0 && a.AvgElapsedMS != b.AvgElapsedMS {
+		return a.AvgElapsedMS < b.AvgElapsedMS
+	}
+	if a.Target.Path != b.Target.Path {
+		return a.Target.Path < b.Target.Path
+	}
+	return a.Target.SHA256 < b.Target.SHA256
+}
+
+func isOfficialAudioHost(host string) bool {
+	for _, suffix := range []string{"qqmusic.qq.com", "music.tc.qq.com", "music.126.net", "ymusic.pstatp.com", "kugou.com", "kugou.cn", "kuwo.cn"} {
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 // Confirmation remains readable for historical decisions written before v2.

@@ -102,3 +102,27 @@ func TestPerPlatformControlAndPolicies(t *testing.T) {
 		t.Fatalf("expected ErrConflict for AutomaticSelect during global pause, got %v", err)
 	}
 }
+
+func TestEvidenceRankingPrefersOfficialCDNAndSpeed(t *testing.T) {
+	a := Evidence{Target: Target{Path: "a.js"}, P: 3, V: 3, OfficialHosts: 0, ThirdParty: 3, AvgElapsedMS: 100}
+	b := Evidence{Target: Target{Path: "b.js"}, P: 3, V: 3, OfficialHosts: 3, ThirdParty: 0, AvgElapsedMS: 300}
+	c := Evidence{Target: Target{Path: "c.js"}, P: 3, V: 3, OfficialHosts: 3, ThirdParty: 0, AvgElapsedMS: 120}
+
+	if !evidenceBetter(b, a) {
+		t.Fatal("expected official CDN source to outrank third-party relay")
+	}
+	if !evidenceBetter(c, b) {
+		t.Fatal("expected faster official CDN source to outrank slower one")
+	}
+
+	// Missing AvgElapsedMS must maintain strict weak ordering (no A>B>C>A cycles).
+	x := Evidence{Target: Target{Path: "a.js"}, P: 3, V: 3, AvgElapsedMS: 200}
+	y := Evidence{Target: Target{Path: "b.js"}, P: 3, V: 3, AvgElapsedMS: 0}
+	z := Evidence{Target: Target{Path: "c.js"}, P: 3, V: 3, AvgElapsedMS: 100}
+	if !evidenceBetter(z, x) || !evidenceBetter(x, y) || !evidenceBetter(z, y) {
+		t.Fatal("expected strict weak ordering when elapsed time is missing")
+	}
+	if evidenceBetter(y, z) {
+		t.Fatal("missing elapsed time must not beat measured elapsed time")
+	}
+}

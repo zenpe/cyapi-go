@@ -61,7 +61,7 @@
   function notice(text,error=false){$('notice').textContent=text;$('notice').classList.toggle('is-error',error);$('notice').hidden=!text;}
   function savedToken(){try{return sessionStorage.getItem(sessionKey)||'';}catch{return '';}}
   function saveToken(){try{if(token)sessionStorage.setItem(sessionKey,token);else sessionStorage.removeItem(sessionKey);}catch{}}
-  function logout(){generation++;token='';saveToken();overview=null;clearTimeout(timer);$('workspace').hidden=true;$('identity').hidden=true;$('login-panel').hidden=false;if($('report-dialog').open)$('report-dialog').close();$('password').value='';recommendationState=null;if($('publish-dialog').open)$('publish-dialog').close();}
+  function logout(){generation++;token='';saveToken();overview=null;clearTimeout(timer);$('workspace').hidden=true;$('identity').hidden=true;$('login-panel').hidden=false;if($('report-dialog').open)$('report-dialog').close();$('password').value='';recommendationState=null;if($('publish-dialog').open)$('publish-dialog').close();if($('manage-dialog')?.open)$('manage-dialog').close();}
   async function openSession(username){await loadSamples();saveToken();$('username').textContent=username;$('identity').hidden=false;$('login-panel').hidden=true;$('workspace').hidden=false;$('password').value='';await refresh();}
   async function restoreSession(){token=savedToken();if(!token)return;const submit=$('login-form').querySelector('button');submit.disabled=true;const label=submit.textContent;submit.textContent='正在恢复登录…';try{const data=await api('/auth/validate-token');await openSession(data.data.username);}catch(e){token='';$('login-error').textContent=e.status===401?'登录已过期，请重新登录':e.status===403?'当前账号没有管理权限':`恢复登录失败：${e.message}。可刷新重试或重新登录`;}finally{submit.disabled=false;submit.textContent=label;}}
   async function api(path,options={}) {
@@ -87,22 +87,23 @@
   function renderSources(){if(!overview)return;const q=$('search').value.trim().toLowerCase(),rows=overview.sources.filter(x=>(x.name+' '+x.path).toLowerCase().includes(q));$('source-rows').replaceChildren();
     $('source-count').textContent=overview.sources.length;$('tested-count').textContent=overview.sources.filter(x=>Object.keys(x.platforms).length>0).length;$('sample-count').textContent=samples.filter(x=>x.enabled).length;
     $('check-all').disabled=busy||!!overview.activeRunId||!overview.sources.length||!samples.some(x=>x.enabled);$('source-empty').hidden=rows.length>0;
-    for(const row of rows){const tr=node('tr'),name=node('td');name.append(node('div',row.name,'source-name'),node('div',row.path,'subtext'));tr.append(name,healthCell(row.platforms.qq,row.path,'qq',row.sha256),healthCell(row.platforms.netease,row.path,'netease',row.sha256));const ops=node('td'),group=node('div',null,'actions');const check=button('检测',()=>start(row.path),'secondary');check.disabled=busy||!!overview.activeRunId||!samples.some(x=>x.enabled);group.append(check);group.append(button(recommendationState?.current?.scriptSha256===row.sha256?'已推荐':'设为推荐',()=>openPublish(row)));
+    for(const row of rows){const tr=node('tr'),name=node('td');name.append(node('div',row.name,'source-name'),node('div',row.path,'subtext'));
       if(automaticState?.enabled){
-        const policies=automaticState.policies||{};
+        const tags=node('div',null,'source-tags'),policies=automaticState.policies||{};
         for(const p of ['qq','netease']){
-          const isCur=automaticState.platforms?.[p]?.targetSha256===row.sha256;
-          const matchedBlocks=(policies.blocked||[]).filter(b=>b.platform===p&&((b.scope==='path'&&b.value===row.path)||(b.scope==='sha256'&&b.value===row.sha256)));
-          const isBlocked=matchedBlocks.length>0;
-          const isPref=(policies.preferred||[]).some(pr=>pr.platform===p&&pr.path===row.path);
-          const tag=p==='qq'?'QQ':'网易';
-          group.append(button(isCur?`已选${tag}`:`设${tag}`,()=>action(()=>automaticAction('select',{platform:p,path:row.path,sha256:row.sha256,mode:'pinned'}))));
-          group.append(button(isBlocked?`解封${tag}`:`屏蔽${tag}`,()=>action(async()=>{
-            if(!isBlocked){await automaticAction('policy',{action:'block',platform:p,scope:'path',value:row.path});return;}
-            for(const b of matchedBlocks){await automaticAction('policy',{action:'unblock',platform:p,scope:b.scope,value:b.value});}
-          })));
-          group.append(button(isPref?`取消${tag}置顶`:`置顶${tag}`,()=>action(()=>automaticAction('policy',{action:isPref?'unprefer':'prefer',platform:p,value:row.path}))));
+          const tag=p==='qq'?'QQ':'网易',plat=automaticState.platforms?.[p]||{},curPath=plat.targetPath||plat.evidence?.target?.path||'';
+          if(plat.targetSha256===row.sha256&&(!curPath||curPath===row.path))tags.append(node('span',`${tag}推荐`,'badge good'));
+          if((policies.preferred||[]).some(pr=>pr.platform===p&&pr.path===row.path))tags.append(node('span',`${tag}置顶`,'badge'));
+          if((policies.blocked||[]).some(b=>b.platform===p&&((b.scope==='path'&&b.value===row.path)||(b.scope==='sha256'&&b.value===row.sha256))))tags.append(node('span',`${tag}已屏蔽`,'badge bad'));
         }
+        if(tags.children.length)name.append(tags);
+      }
+      tr.append(name,healthCell(row.platforms.qq,row.path,'qq',row.sha256),healthCell(row.platforms.netease,row.path,'netease',row.sha256));
+      const ops=node('td'),group=node('div',null,'actions');const check=button('检测',()=>start(row.path),'secondary sm');check.disabled=busy||!!overview.activeRunId||!samples.some(x=>x.enabled);group.append(check);
+      if(automaticState?.enabled){
+        group.append(button('策略管理',()=>openManage(row),'quiet sm'));
+      }else{
+        group.append(button(recommendationState?.current?.scriptSha256===row.sha256?'已推荐':'设为推荐',()=>openPublish(row),'quiet sm'));
       }
       ops.append(group);tr.append(ops);$('source-rows').append(tr);}
   }
@@ -110,7 +111,7 @@
   function renderHistory(){$('history-list').replaceChildren();if(!overview.runs.length){$('history-list').append(node('p','暂无检测记录。选择音源并运行首次检测。','muted'));return;}
     for(const run of overview.runs){const row=node('div',null,'history-row'),meta=node('div');meta.append(node('span',stateName(run.state),'badge'),node('span',`${run.completed}/${run.planned}`),node('span',date(run.startedAt),'muted small'));row.append(meta,button('查看报告',()=>showReport(run.runId)));$('history-list').append(row);}}
   async function loadRecommendations(){const data=await api('/admin/source-recommendations');recommendationState=data;const current=data.current;$('recommendation-current').textContent=current.releaseId?`${current.originalName} · ${current.scriptSha256.slice(0,12)} · ${date(current.publishedAt)}`:'暂未发布推荐音源';$('recommendation-note').textContent='旧版客户端单脚本推荐。'+(data.enabled?'':'公共推荐入口尚未启用，请在服务配置启用 source_recommendation.enabled。 ')+(current.note||'');$('recommendation-history').replaceChildren();for(const item of data.history){const row=node('div',null,'history-row');row.append(node('span',`${item.originalName} · ${item.scriptSha256.slice(0,12)} · ${date(item.publishedAt)}`));if(item.releaseId!==current.releaseId)row.append(button('回退到此版本',()=>openPublish(item,true)));$('recommendation-history').append(row);}}
-  const automaticReasons={initial_source_selected:'已检测合格并发布',current_source_healthy:'当前推荐符合检查条件，继续使用',awaiting_failure_recheck:'当前推荐检查异常，等待一次复测',searching_replacement:'复测仍异常，正在寻找替代音源',replaced_after_failed_recheck:'已找到合格替代音源并发布',searching_initial_source:'正在寻找首个合格音源',no_eligible_source:'本轮未找到合格音源，等待下次搜索',probe_limited:'检测受到环境限制，保留当前推荐',insufficient_samples:'测试样例不足',publication_inputs_changed:'发布前输入已变化，重新检查',awaiting_check:'等待检查',rollback_and_pause:'回退并暂停',pinned_source_unhealthy:'人工指定源异常，等待人工处理',blocked_by_policy:'当前源已被屏蔽，等待替换',sustained_evidence_improvement:'历史版本：多轮证据改善'};
+  const automaticReasons={initial_source_selected:'已检测合格并发布',current_source_healthy:'当前推荐符合检查条件，继续使用',awaiting_failure_recheck:'当前推荐检查异常，等待一次复测',searching_replacement:'复测仍异常，正在寻找替代音源',replaced_after_failed_recheck:'已找到合格替代音源并发布',searching_initial_source:'正在寻找首个合格音源',comparing_candidates:'已发现可用候选，正在小窗口择优',no_eligible_source:'本轮未找到合格音源，等待下次搜索',probe_limited:'检测受到环境限制，保留当前推荐',insufficient_samples:'测试样例不足',publication_inputs_changed:'发布前输入已变化，重新检查',awaiting_check:'等待检查',rollback_and_pause:'回退并暂停',pinned_source_unhealthy:'人工指定源异常，等待人工处理',blocked_by_policy:'当前源已被屏蔽，等待替换',sustained_evidence_improvement:'历史版本：多轮证据改善'};
   const platformModeLabel = m => ({auto:'自动维护',pinned:'人工指定',paused:'已暂停'}[m]||'自动维护');
   async function loadAutomatic(){
     automaticReasons.check_failed_retry_scheduled='本轮检查失败，已安排重试';
@@ -120,19 +121,22 @@
     if(data.enabled){const r=data.runtime||{}; $('automatic-mode').textContent+=` · 已完成 ${r.completedTasks||0} 项，资源读取 ${((r.resourceBytes||0)/1048576).toFixed(1)} MiB（不含脚本接口流量）`;if(data.progress)$('automatic-mode').textContent+=` · 当前批次 ${data.progress.completed}/${data.progress.planned}`;}
     $('automatic-platforms').replaceChildren();
     for(const platform of ['qq','netease']){
-      const h=data.platforms[platform],e=h.evidence,hasTarget=!!h.targetSha256,card=node('div'),mode=h.mode||'auto';
-      card.append(node('h3',`${platformName(platform)} · ${platformModeLabel(mode)}`),node('p',e?.target?.name||(hasTarget?'已发布，等待本轮检查':'暂未发布推荐')),
-        node('p',e?`${e.p}/${e.n} 项符合资源检查条件 · ${e.v} 项有时长依据`:'尚无本轮检查证据','small'));
+      const h=data.platforms[platform],e=h.evidence,hasTarget=!!h.targetSha256,card=node('div',null,'platform-card'),mode=h.mode||'auto';
+      const head=node('div',null,'platform-card-head');
+      const modeCls=mode==='auto'?'good':mode==='pinned'?'warn':'';
+      head.append(node('h3',platformName(platform)),node('span',platformModeLabel(mode),`badge ${modeCls}`));
+      card.append(head,node('p',e?.target?.name||(hasTarget?'已发布，等待本轮检查':'暂未发布推荐'),'platform-card-title'),
+        node('p',e?`${e.p}/${e.n} 项符合资源检查条件 · ${e.v} 项有时长依据`:'尚无本轮检查证据','muted small'));
       if(hasTarget)card.append(node('p',`${({available:'有符合条件的资源',degraded:'检查异常',limited:'检查受限',unavailable:'待检查'})[h.health]||'待检查'}${e&&h.stale?' · 证据已过期':''}`,'small'));
       card.append(node('p',automaticReasons[h.decisionReason]||h.decisionReason||'等待检查','small'));
-      card.append(node('p',hasTarget?`${h.failedChecks===1?'异常复测':'下次巡检'} ${date(h.nextCheck)}`:`下次候选搜索 ${date(data.runtime?.fullDue)}`,'small'));
+      card.append(node('p',hasTarget?`${h.failedChecks===1?'异常复测':'下次巡检'} ${date(h.nextCheck)}`:`下次候选搜索 ${date(data.runtime?.fullDue)}`,'muted small'));
       if(data.enabled){
-        const acts=node('div',null,'actions');
+        const acts=node('div',null,'platform-card-actions');
         const nextMode=mode==='paused'?'auto':'paused';
-        acts.append(button(mode==='paused'?'恢复此平台':'暂停此平台',()=>action(()=>automaticAction('control',{platform,mode:nextMode}))));
-        if(mode==='pinned')acts.append(button('切回自动',()=>action(()=>automaticAction('control',{platform,mode:'auto'}))));
-        acts.append(button('巡检此平台',()=>action(()=>automaticAction('check',{platform}))));
-        if(data.state?.previousPlanId)acts.append(button('回退此平台',()=>action(()=>automaticAction('rollback',{platform,fromPlanId:data.state.previousPlanId}))));
+        acts.append(button(mode==='paused'?'恢复':'暂停',()=>action(()=>automaticAction('control',{platform,mode:nextMode})),'secondary sm'));
+        if(mode==='pinned')acts.append(button('切回自动',()=>action(()=>automaticAction('control',{platform,mode:'auto'})),'secondary sm'));
+        acts.append(button('巡检',()=>action(()=>automaticAction('check',{platform})),'quiet sm'));
+        if(data.state?.previousPlanId)acts.append(button('回退',()=>action(()=>automaticAction('rollback',{platform,fromPlanId:data.state.previousPlanId})),'quiet sm'));
         card.append(acts);
       }
       $('automatic-platforms').append(card);
@@ -146,6 +150,40 @@
   $('automatic-rollback').addEventListener('click',()=>action(()=>automaticAction('rollback',{fromPlanId:automaticState.state.previousPlanId})));
   $('automatic-history').addEventListener('click',()=>action(async()=>{const data=await api('/admin/source-recommendations/automatic/history');$('automatic-history-list').replaceChildren();for(const d of data.history){const row=node('div',null,'history-row');row.append(node('span',`${date(d.at)} · ${d.actor} · ${automaticReasons[d.reason]||d.reason} · ${d.planId}`));if(d.evidence)row.append(node('p',`${d.evidence.target.name} · ${d.evidence.p}/${d.evidence.n} 项符合检查条件 · 检测版本 ${d.evidence.probeVersion}`,'small'));if(d.confirmation){const gains=Object.keys(d.confirmation.gains||{});row.append(node('p',`历史确认 ${d.confirmation.rounds.length} 轮 · 新增证据 ${gains.length} 首 · 检测版本 ${d.confirmation.rounds[0]?.probeVersion||'—'}`,'small'));}row.append(button('回退并暂停',()=>action(()=>automaticAction('rollback',{fromPlanId:d.planId}))));$('automatic-history-list').append(row);}$('automatic-history-list').hidden=false;}));
   function renderSongSummary(report){const section=node('section',null,'task-card');section.append(node('h3','按歌曲比较'));for(const sample of report.samples){const results=report.results.filter(r=>r.sampleId===sample.id);if(!results.length)continue;const positives=results.filter(r=>r.outcome==='recognized_audio'&&!r.resource.duplicateSampleIds?.length),failures=results.filter(r=>r.outcome==='failed');section.append(node('p',`${sample.title} · ${platformName(sample.platform)}：${positives.length}/${results.length} 个脚本资源符合检查条件${failures.length>1?' · 多个脚本共同失败，不单首否决整个渠道':''}`,'small'));}$('report-results').append(section);}
+  function openManage(row){
+    const dlg=$('manage-dialog');if(!dlg||!automaticState)return;
+    $('manage-target').textContent=`${row.name} · ${row.path} · ${row.sha256.slice(0,12)}`;
+    const box=$('manage-platforms');box.replaceChildren();
+    const policies=automaticState.policies||{};
+    const runAndRefresh=fn=>action(async()=>{await fn();openManage(row);});
+    for(const p of ['qq','netease']){
+      const sec=node('section',null,'manage-box');
+      const plat=automaticState.platforms?.[p]||{};
+      const curPath=plat.targetPath||plat.evidence?.target?.path||'';
+      const isCur=plat.targetSha256===row.sha256&&(!curPath||curPath===row.path);
+      const isPinned=isCur&&(plat.mode||'auto')==='pinned';
+      const matchedBlocks=(policies.blocked||[]).filter(b=>b.platform===p&&((b.scope==='path'&&b.value===row.path)||(b.scope==='sha256'&&b.value===row.sha256)));
+      const isBlocked=matchedBlocks.length>0;
+      const isPref=(policies.preferred||[]).some(pr=>pr.platform===p&&pr.path===row.path);
+      sec.append(node('h3',platformName(p)));
+      const stText=isBlocked?'状态：已屏蔽':isPinned?'状态：已人工指定':isCur?'状态：当前自动推荐':isPref?'状态：优先候选':'状态：正常参与候选';
+      sec.append(node('p',stText,'muted small'));
+      const acts=node('div',null,'manage-box-actions');
+      const selectLabel=isPinned?'当前已是人工指定':isCur?'锁定当前推荐（人工指定）':'设为该平台推荐（人工指定）';
+      const selectBtn=button(selectLabel,()=>runAndRefresh(()=>automaticAction('select',{platform:p,path:row.path,sha256:row.sha256,mode:'pinned'})),isPinned?'secondary sm':'primary sm');
+      selectBtn.disabled=busy||isPinned;
+      const prefBtn=button(isPref?'取消置顶':'置顶为优先候选',()=>runAndRefresh(()=>automaticAction('policy',{action:isPref?'unprefer':'prefer',platform:p,value:row.path})),'secondary sm');
+      const blockBtn=button(isBlocked?'解除屏蔽':'屏蔽此音源',()=>runAndRefresh(async()=>{
+        if(!isBlocked){await automaticAction('policy',{action:'block',platform:p,scope:'path',value:row.path});return;}
+        for(const b of matchedBlocks){await automaticAction('policy',{action:'unblock',platform:p,scope:b.scope,value:b.value});}
+      }),isBlocked?'secondary sm':'secondary sm danger');
+      acts.append(selectBtn,prefBtn,blockBtn);sec.append(acts);box.append(sec);
+    }
+    const leg=$('manage-legacy');leg.replaceChildren();
+    leg.append(node('span','旧版兼容：手动发布单脚本全局推荐','muted small'),button(recommendationState?.current?.scriptSha256===row.sha256?'已全局推荐':'设为全局推荐',()=>{dlg.close();openPublish(row);},'quiet sm'));
+    if(!dlg.open)dlg.showModal();
+  }
+  $('close-manage')?.addEventListener('click',()=>$('manage-dialog').close());
   function openPublish(target,rollback=false){if(busy||!recommendationState)return;const current=recommendationState.current;publishTarget={target,rollback,expectedReleaseId:current.releaseId||''};$('publish-target').textContent=`${current.originalName||'未发布'} → ${rollback?target.originalName:target.name} · ${(rollback?target.scriptSha256:target.sha256).slice(0,12)}`;const platforms=target.platforms||{};$('publish-health').textContent=rollback?'将归档的历史版本作为一次新发布。历史检测可能已过期。':Object.keys(platforms).length?['qq','netease'].map(p=>{const h=platforms[p];return !h?`${platformName(p)}：未检测`:`${platformName(p)}：${h.Recognized} 资源可识别，${h.Short} 疑似短资源，${h.Failed} 失败${h.Limited?`（其中 ${h.Limited} 项涉及检测限制）`:``}，${h.Unverified} 资源未验证，${h.Unsupported} 不支持，${h.Canceled||0} 已取消${h.SuspectedEncrypted?`；未验证中 ${h.SuspectedEncrypted} 项疑似加密`:""}${h.Duplicate?`；其中 ${h.Duplicate} 项重复资源，需核对`:''}${h.Stale?'（已过期）':''}`;}).join('；'):'此版本尚无匹配检测记录。发布不会自动验证客户端可播放性。';$('publish-note').value='';$('publish-error').textContent='';$('publish-dialog').showModal();}
   $('close-publish').addEventListener('click',()=>$('publish-dialog').close());
   $('publish-form').addEventListener('submit',async event=>{event.preventDefault();if(!publishTarget||busy)return;busy=true;const submit=event.currentTarget.querySelector('[type=submit]');submit.disabled=true;try{const {target,rollback,expectedReleaseId}=publishTarget;const body={expectedReleaseId,sha256:rollback?target.scriptSha256:target.sha256,note:$('publish-note').value.trim(),...(rollback?{fromReleaseId:target.releaseId}:{generation:target.generation,path:target.path})};const data=await api('/admin/source-recommendations',{method:'POST',body:JSON.stringify(body)});$('publish-dialog').close();notice(data.reused?'当前已推荐该版本':'推荐已发布，客户端启动检查时可获取此版本');await refresh();}catch(e){$('publish-error').textContent=e.status===409?'推荐或音源版本已变化，请关闭此窗口后重新选择并确认。':e.message;if(e.status===409)await refresh();}finally{busy=false;submit.disabled=false;renderSources();}});

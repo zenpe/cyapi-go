@@ -22,14 +22,17 @@ type AutomaticOptions struct {
 }
 type PlatformStatus struct {
 	TargetSHA256   string        `json:"targetSha256"`
+	TargetPath     string        `json:"targetPath,omitempty"`
 	Mode           string        `json:"mode,omitempty"`
 	Health         string        `json:"health"`
 	Stale          bool          `json:"stale"`
 	DecisionReason string        `json:"decisionReason"`
 	Evidence       *Evidence     `json:"evidence,omitempty"`
-	Baseline       *Evidence     `json:"baseline,omitempty"`
-	Candidate      *Target       `json:"candidate,omitempty"`
-	Confirmation   *Confirmation `json:"confirmation,omitempty"`
+	Baseline           *Evidence     `json:"baseline,omitempty"`
+	Candidate          *Target       `json:"candidate,omitempty"`
+	CandidateEvidence  *Evidence     `json:"candidateEvidence,omitempty"`
+	CandidateLookahead int           `json:"candidateLookahead,omitempty"`
+	Confirmation       *Confirmation `json:"confirmation,omitempty"`
 	NextCheck      time.Time     `json:"nextCheck"`
 	FailedChecks   int           `json:"failedChecks,omitempty"`
 }
@@ -416,34 +419,66 @@ func (a *Automatic) Tick(ctx context.Context) error {
 		incumbentBlocked := policies.IsBlocked(platform, plan.Targets[platform].Path, plan.Targets[platform].SHA256)
 		canSelect := st.Mode(platform) == "auto" && (plan.Targets[platform].SHA256 == "" || incumbentBlocked || (current != nil && status.FailedChecks >= 2))
 		if canSelect {
-			selected := false
-			for _, x := range observations {
+			var winner *Evidence
+			if prev := status.CandidateEvidence; prev != nil && prev.SampleVersion == sampleVersionFor(observations, prev.SampleVersion) && !policies.IsBlocked(platform, prev.Target.Path, prev.Target.SHA256) && now.Sub(prev.StartedAt) <= a.Options.Policy.MaxAge && prev.Target != plan.Targets[platform] {
+				cp := *prev
+				winner = &cp
+			}
+			for i := range observations {
+				x := observations[i]
 				if x.Target == plan.Targets[platform] || x.P < a.Options.Policy.MinPositive || policies.IsBlocked(platform, x.Target.Path, x.Target.SHA256) {
 					continue
 				}
-				expected := st
-				expected.ControlRevision = r.ActiveRevision
-				_, e = a.Store.AutomaticPublish(ctx, expected, platform, x, plan.Targets[platform].SHA256, a.Options.Policy, now, a.Options.Enabled)
-				if e != nil {
-					status.DecisionReason = "publication_inputs_changed"
-					// Retry discovery after backoff instead of losing the final candidate.
-					r.FullDue = now
-					return a.deferFailure(r, e)
+				if winner == nil || evidenceBetter(x, *winner) {
+					cp := x
+					winner = &cp
 				}
-				status.TargetSHA256 = x.Target.SHA256
-				status.Evidence = &x
-				status.Health = "available"
-				status.NextCheck = evidenceAt.Add(a.Options.WatchInterval)
-				status.FailedChecks = 0
-				status.DecisionReason = "initial_source_selected"
-				if plan.Targets[platform].SHA256 != "" {
-					status.DecisionReason = "replaced_after_failed_recheck"
-				}
-				r.dropPlatform(platform)
-				selected = true
-				break
 			}
-			if !selected {
+			selected := false
+			if winner != nil {
+				needsLookahead := discovery && r.hasPlatform(platform) && (winner.P < winner.N || (winner.ThirdParty > 0 && winner.OfficialHosts == 0))
+				if needsLookahead {
+					if status.CandidateEvidence == nil {
+						status.CandidateLookahead = 2
+					} else {
+						status.CandidateLookahead--
+					}
+				}
+				if needsLookahead && status.CandidateLookahead > 0 {
+					t := winner.Target
+					status.Candidate = &t
+					status.CandidateEvidence = winner
+					status.DecisionReason = "comparing_candidates"
+				} else {
+					expected := st
+					expected.ControlRevision = r.ActiveRevision
+					_, e = a.Store.AutomaticPublish(ctx, expected, platform, *winner, plan.Targets[platform].SHA256, a.Options.Policy, now, a.Options.Enabled)
+					if e != nil {
+						status.Candidate = nil
+						status.CandidateEvidence = nil
+						status.CandidateLookahead = 0
+						status.DecisionReason = "publication_inputs_changed"
+						// Retry discovery after backoff instead of losing the final candidate.
+						r.FullDue = now
+						return a.deferFailure(r, e)
+					}
+					status.TargetSHA256 = winner.Target.SHA256
+					status.Evidence = winner
+					status.Health = "available"
+					status.NextCheck = evidenceAt.Add(a.Options.WatchInterval)
+					status.FailedChecks = 0
+					status.Candidate = nil
+					status.CandidateEvidence = nil
+					status.CandidateLookahead = 0
+					status.DecisionReason = "initial_source_selected"
+					if plan.Targets[platform].SHA256 != "" {
+						status.DecisionReason = "replaced_after_failed_recheck"
+					}
+					r.dropPlatform(platform)
+					selected = true
+				}
+			}
+			if !selected && status.CandidateEvidence == nil {
 				if plan.Targets[platform].SHA256 == "" {
 					status.DecisionReason = "searching_initial_source"
 				}
@@ -839,11 +874,12 @@ func (a *Automatic) Status(ctx context.Context, private bool) (map[string]any, e
 		if p.Targets[platform].SHA256 != status.TargetSHA256 {
 			status = &PlatformStatus{TargetSHA256: p.Targets[platform].SHA256, Health: "unavailable", Stale: false, DecisionReason: "awaiting_check", NextCheck: now}
 		}
+		status.TargetPath = p.Targets[platform].Path
 		status.Mode = st.Mode(platform)
 		if private {
 			platforms[platform] = status
 		} else {
-			row := map[string]any{"targetSha256": status.TargetSHA256, "mode": status.Mode, "health": status.Health, "stale": status.Stale, "decisionReason": status.DecisionReason}
+			row := map[string]any{"targetSha256": status.TargetSHA256, "targetPath": status.TargetPath, "mode": status.Mode, "health": status.Health, "stale": status.Stale, "decisionReason": status.DecisionReason}
 			if x := status.Evidence; x != nil {
 				row["checkedAt"] = x.CheckedAt
 				row["n"] = x.N
@@ -893,6 +929,9 @@ func (r *AutomaticRuntime) syncControlRevision(revision uint64) bool {
 	r.Generation = ""
 	for _, p := range r.Platforms {
 		p.Confirmation = nil
+		p.Candidate = nil
+		p.CandidateEvidence = nil
+		p.CandidateLookahead = 0
 		p.FailedChecks = 0
 	}
 	return true
@@ -912,6 +951,11 @@ func (r *AutomaticRuntime) requeueActive() {
 func (r *AutomaticRuntime) dropPlatform(platform string) {
 	// Catalog refreshes must not re-enqueue a platform already settled in this search.
 	r.Done["platform:"+platform] = true
+	if p := r.Platforms[platform]; p != nil {
+		p.Candidate = nil
+		p.CandidateEvidence = nil
+		p.CandidateLookahead = 0
+	}
 	kept := make([]scanItem, 0, len(r.Queue))
 	for _, item := range r.Queue {
 		if item.Platform != platform {
@@ -920,6 +964,13 @@ func (r *AutomaticRuntime) dropPlatform(platform string) {
 	}
 	r.Queue = kept
 }
+func sampleVersionFor(observations []Evidence, fallback string) string {
+	if len(observations) > 0 && observations[0].SampleVersion != "" {
+		return observations[0].SampleVersion
+	}
+	return fallback
+}
+
 func (r *AutomaticRuntime) hasPlatform(platform string) bool {
 	for _, item := range r.Queue {
 		if item.Platform == platform {
