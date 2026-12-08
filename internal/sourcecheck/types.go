@@ -14,7 +14,7 @@ import (
 )
 
 const ProtocolVersion = 1
-const ProbeVersion = "goja-probe-v7"
+const ProbeVersion = "goja-probe-v8"
 const MaxScriptBytes = 8 << 20
 const MaxJobBytes = 12 << 20
 const TaskTimeout = 40 * time.Second
@@ -113,12 +113,57 @@ func (j Job) validate() error {
 	return j.Sample.validate()
 }
 
+const MaxBatchSamples = 8
+
+type BatchJob struct {
+	Format       int      `json:"format"`
+	ID           string   `json:"jobId"`
+	ScriptPath   string   `json:"scriptPath"`
+	ScriptSHA256 string   `json:"scriptSha256"`
+	Script       []byte   `json:"script"`
+	Samples      []Sample `json:"samples"`
+	Quality      string   `json:"quality"`
+}
+
+func (b BatchJob) validate() error {
+	if b.Format != ProtocolVersion || !idPattern.MatchString(b.ID) || b.Quality != "128k" || len(b.Script) == 0 || len(b.Script) > MaxScriptBytes || digest(b.Script) != b.ScriptSHA256 {
+		return errors.New("invalid worker batch job or script digest")
+	}
+	if len(b.Samples) == 0 || len(b.Samples) > MaxBatchSamples {
+		return errors.New("invalid batch sample count")
+	}
+	for _, s := range b.Samples {
+		if err := s.validate(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b BatchJob) item(index int) Job {
+	return Job{
+		Format:       b.Format,
+		ID:           fmt.Sprintf("%s-%d", b.ID, index+1),
+		ScriptPath:   b.ScriptPath,
+		ScriptSHA256: b.ScriptSHA256,
+		Script:       b.Script,
+		Sample:       b.Samples[index],
+		Quality:      b.Quality,
+	}
+}
+
 type ResourceResult struct {
 	Extension          string   `json:"extension,omitempty"`
 	HeaderHex          string   `json:"headerHex,omitempty"`
 	DuplicateSampleIDs []string `json:"duplicateSampleIds,omitempty"`
+	DuplicateBy        string   `json:"duplicateBy,omitempty"`
 	Complete           bool     `json:"complete,omitempty"`
 	SHA256             string   `json:"sha256,omitempty"`
+	PayloadSHA256      string   `json:"payloadSha256,omitempty"`
+	Channels           int      `json:"channels,omitempty"`
+	SampleRateHz       int      `json:"sampleRateHz,omitempty"`
+	BitrateKbps        int      `json:"bitrateKbps,omitempty"`
+	PromoDetected      bool     `json:"promoDetected,omitempty"`
 	Status             string   `json:"status"`
 	Host               string   `json:"host,omitempty"`
 	FinalHost          string   `json:"finalHost,omitempty"`

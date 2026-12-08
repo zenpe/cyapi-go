@@ -9,11 +9,13 @@ import (
 )
 
 type mp4AudioTrack struct {
-	sound     bool
-	entry     bool
-	codec     string
-	timescale uint32
-	duration  uint64
+	sound      bool
+	entry      bool
+	codec      string
+	channels   int
+	sampleRate int
+	timescale  uint32
+	duration   uint64
 }
 
 // Only traverse metadata needed for audio evidence. Never expand sample tables,
@@ -98,6 +100,8 @@ func identifyMP4(data []byte, out *ResourceResult) {
 			}
 			entry := payload.(*mp4.AudioSampleEntry)
 			track.entry = entry.EntryVersion == 0 && entry.ChannelCount > 0 && entry.GetSampleRate() > 0
+			track.channels = int(entry.ChannelCount)
+			track.sampleRate = int(entry.GetSampleRate())
 			track.codec = "mp4a"
 			return h.Expand(track)
 		case "moov/trak/mdia/minf/stbl/stsd/mp4a/esds":
@@ -132,6 +136,8 @@ func identifyMP4(data []byte, out *ResourceResult) {
 		out.Status = "recognized_audio"
 		out.Format = "m4a"
 		out.Codec = track.codec
+		out.Channels = track.channels
+		out.SampleRateHz = track.sampleRate
 		if track.timescale > 0 && track.duration > 0 && track.duration != 0xffffffff && track.duration != 0xffffffffffffffff && track.duration/uint64(track.timescale) <= 86400 {
 			ms := int64(track.duration/uint64(track.timescale)*1000 + track.duration%uint64(track.timescale)*1000/uint64(track.timescale))
 			if ms > 0 {

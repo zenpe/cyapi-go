@@ -5,6 +5,7 @@ const (
 	OutcomeUnverified  = "unverified"
 	OutcomeRecognized  = "recognized_audio"
 	OutcomeShort       = "suspected_short_resource"
+	OutcomePromo       = "suspected_promo_audio"
 	OutcomeUnsupported = "unsupported"
 	OutcomeCanceled    = "canceled"
 )
@@ -23,7 +24,10 @@ func ClassifyResult(r Result) string {
 	}
 	switch r.Resource.Status {
 	case "recognized_audio":
-		if r.Resource.Assessment == "suspected_short_resource" {
+		if r.Resource.PromoDetected {
+			return OutcomePromo
+		}
+		if r.Resource.Assessment == "suspected_short_resource" || r.Resource.Assessment == "suspected_long_resource" {
 			return OutcomeShort
 		}
 		return OutcomeRecognized

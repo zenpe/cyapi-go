@@ -22,6 +22,7 @@ type AutomaticOptions struct {
 }
 type PlatformStatus struct {
 	TargetSHA256   string        `json:"targetSha256"`
+	Mode           string        `json:"mode,omitempty"`
 	Health         string        `json:"health"`
 	Stale          bool          `json:"stale"`
 	DecisionReason string        `json:"decisionReason"`
@@ -352,6 +353,10 @@ func (a *Automatic) Tick(ctx context.Context) error {
 				current = x
 			}
 		}
+		policies, pe := a.Store.AutomaticPolicies(ctx)
+		if pe != nil {
+			return a.deferFailure(r, pe)
+		}
 		if current != nil {
 			status.NextCheck = evidenceAt.Add(a.Options.WatchInterval)
 			previous := status.Evidence
@@ -361,6 +366,15 @@ func (a *Automatic) Tick(ctx context.Context) error {
 			status.TargetSHA256 = current.Target.SHA256
 			status.Evidence = current
 			switch {
+			case policies.IsBlocked(platform, current.Target.Path, current.Target.SHA256):
+				status.FailedChecks = 2
+				status.Health = "degraded"
+				status.DecisionReason = "blocked_by_policy"
+				if st.Mode(platform) == "auto" && !discovery {
+					r.FullDue = now
+					delete(r.Done, "platform:"+platform)
+					r.Generation = ""
+				}
 			case current.P >= a.Options.Policy.MinPositive:
 				status.FailedChecks = 0
 				status.Health = "available"
@@ -382,24 +396,29 @@ func (a *Automatic) Tick(ctx context.Context) error {
 					status.DecisionReason = "awaiting_failure_recheck"
 					status.NextCheck = now.Add(time.Minute)
 				} else {
-					status.DecisionReason = "searching_replacement"
-					if !discovery && !alreadySearching {
-						r.FullDue = now
-						// Reopen this platform even if the other platform's search
-						// is still using the queue from an earlier publication.
-						delete(r.Done, "platform:"+platform)
-						r.Generation = ""
+					if st.Mode(platform) == "pinned" {
+						status.DecisionReason = "pinned_source_unhealthy"
+					} else {
+						status.DecisionReason = "searching_replacement"
+						if !discovery && !alreadySearching {
+							r.FullDue = now
+							// Reopen this platform even if the other platform's search
+							// is still using the queue from an earlier publication.
+							delete(r.Done, "platform:"+platform)
+							r.Generation = ""
+						}
 					}
 				}
 			}
 		}
-		// Keep a qualifying incumbent. Only initial selection or a twice-failed
-		// incumbent permits publication; unrelated candidate batches cannot reset it.
-		canSelect := plan.Targets[platform].SHA256 == "" || (current != nil && status.FailedChecks >= 2)
+		// Keep a qualifying incumbent. Only initial selection, a twice-failed
+		// incumbent, or a blocked incumbent permits publication; pinned platforms never auto-replace.
+		incumbentBlocked := policies.IsBlocked(platform, plan.Targets[platform].Path, plan.Targets[platform].SHA256)
+		canSelect := st.Mode(platform) == "auto" && (plan.Targets[platform].SHA256 == "" || incumbentBlocked || (current != nil && status.FailedChecks >= 2))
 		if canSelect {
 			selected := false
 			for _, x := range observations {
-				if x.Target == plan.Targets[platform] || x.P < a.Options.Policy.MinPositive {
+				if x.Target == plan.Targets[platform] || x.P < a.Options.Policy.MinPositive || policies.IsBlocked(platform, x.Target.Path, x.Target.SHA256) {
 					continue
 				}
 				expected := st
@@ -539,10 +558,27 @@ func (a *Automatic) Tick(ctx context.Context) error {
 	var candidates []Target
 	full := false
 	catalogChanged := false
+	policies, pe := a.Store.AutomaticPolicies(ctx)
+	if pe != nil {
+		return a.deferFailure(r, pe)
+	}
+	for _, p := range []string{"qq", "netease"} {
+		t := plan.Targets[p]
+		if st.Mode(p) == "auto" && t.SHA256 != "" && policies.IsBlocked(p, t.Path, t.SHA256) {
+			if r.Platforms[p].FailedChecks < 2 {
+				r.Platforms[p].FailedChecks = 2
+				r.Platforms[p].DecisionReason = "blocked_by_policy"
+				r.FullDue = now
+				delete(r.Done, "platform:"+p)
+				r.Generation = ""
+				dirty = true
+			}
+		}
+	}
 	if len(r.Queue) == 0 && now.Before(r.FullDue) && !now.Before(r.ResumeAt) {
 		needsSource := false
 		for _, p := range []string{"qq", "netease"} {
-			if plan.Targets[p].SHA256 == "" || r.Platforms[p].FailedChecks >= 2 {
+			if st.Mode(p) == "auto" && (plan.Targets[p].SHA256 == "" || r.Platforms[p].FailedChecks >= 2) {
 				needsSource = true
 			}
 		}
@@ -559,6 +595,12 @@ func (a *Automatic) Tick(ctx context.Context) error {
 	}
 	// Normal watches inspect only the incumbent, including one scheduled recheck.
 	for _, p := range []string{"qq", "netease"} {
+		if st.Mode(p) == "paused" {
+			continue
+		}
+		if st.Mode(p) == "auto" && policies.IsBlocked(p, plan.Targets[p].Path, plan.Targets[p].SHA256) {
+			continue
+		}
 		status := r.Platforms[p]
 		if !now.Before(status.NextCheck) && plan.Targets[p].SHA256 != "" {
 			platform = p
@@ -582,6 +624,9 @@ func (a *Automatic) Tick(ctx context.Context) error {
 			r.Generation = manifest.Generation
 			r.Queue = nil
 			for _, p := range []string{"qq", "netease"} {
+				if st.Mode(p) != "auto" {
+					continue
+				}
 				if plan.Targets[p].SHA256 != "" && r.Platforms[p].FailedChecks < 2 {
 					continue
 				}
@@ -590,6 +635,9 @@ func (a *Automatic) Tick(ctx context.Context) error {
 				}
 				for _, f := range manifest.Files {
 					if strings.HasSuffix(f.Path, ".js") {
+						if policies.IsBlocked(p, f.Path, f.SHA256) {
+							continue
+						}
 						t := Target{f.Path, f.SHA256, scriptName(f.Path)}
 						key := p + f.Path + f.SHA256
 						if !r.Done[key] && t != plan.Targets[p] {
@@ -599,6 +647,11 @@ func (a *Automatic) Tick(ctx context.Context) error {
 				}
 			}
 			sort.SliceStable(r.Queue, func(i, j int) bool {
+				pi := policies.IsPreferred(r.Queue[i].Platform, r.Queue[i].Target.Path)
+				pj := policies.IsPreferred(r.Queue[j].Platform, r.Queue[j].Target.Path)
+				if pi != pj {
+					return pi
+				}
 				return r.Queue[i].Platform+r.Queue[i].Target.Path < r.Queue[j].Platform+r.Queue[j].Target.Path
 			})
 		}
@@ -667,8 +720,9 @@ func (a *Automatic) Tick(ctx context.Context) error {
 		r.Queue = remaining
 	}
 	selections := []sourcecheck.ScriptSelection{}
-	// Replacement batches recheck the incumbent so recovery stops the search.
-	if t := plan.Targets[platform]; t.SHA256 != "" && (!full || r.Platforms[platform].FailedChecks >= 2) {
+	// Replacement batches recheck the incumbent so recovery stops the search,
+	// unless the incumbent is blocked by administrative policy.
+	if t := plan.Targets[platform]; t.SHA256 != "" && !policies.IsBlocked(platform, t.Path, t.SHA256) && (!full || r.Platforms[platform].FailedChecks >= 2) {
 		selections = append(selections, sourcecheck.ScriptSelection{Path: t.Path, SHA256: t.SHA256, Archived: true})
 	}
 	for _, t := range candidates {
@@ -737,6 +791,12 @@ func (a *Automatic) Request(ctx context.Context, in ControlInput) (string, error
 	if st.CurrentPlanID != in.ExpectedPlanID || st.ControlRevision != in.ExpectedRevision || !a.Options.Enabled || st.Paused {
 		return "", ErrConflict
 	}
+	if in.Platform != "" && in.Platform != "qq" && in.Platform != "netease" {
+		return "", ErrInvalid
+	}
+	if in.Platform != "" && st.Mode(in.Platform) == "paused" {
+		return "", ErrConflict
+	}
 	r.syncControlRevision(st.ControlRevision)
 	if r.RequestedID != "" {
 		return r.RequestedID, nil
@@ -749,9 +809,17 @@ func (a *Automatic) Request(ctx context.Context, in ControlInput) (string, error
 		return "", e
 	}
 	r.RetryAt = time.Time{}
-	r.ForceFresh = map[string]bool{"qq": true, "netease": true}
-	for _, status := range r.Platforms {
-		status.NextCheck = time.Time{}
+	if in.Platform != "" {
+		if r.ForceFresh == nil {
+			r.ForceFresh = map[string]bool{}
+		}
+		r.ForceFresh[in.Platform] = true
+		r.Platforms[in.Platform].NextCheck = time.Time{}
+	} else {
+		r.ForceFresh = map[string]bool{"qq": true, "netease": true}
+		for _, status := range r.Platforms {
+			status.NextCheck = time.Time{}
+		}
 	}
 	e = a.save(r)
 	return r.RequestedID, e
@@ -771,10 +839,11 @@ func (a *Automatic) Status(ctx context.Context, private bool) (map[string]any, e
 		if p.Targets[platform].SHA256 != status.TargetSHA256 {
 			status = &PlatformStatus{TargetSHA256: p.Targets[platform].SHA256, Health: "unavailable", Stale: false, DecisionReason: "awaiting_check", NextCheck: now}
 		}
+		status.Mode = st.Mode(platform)
 		if private {
 			platforms[platform] = status
 		} else {
-			row := map[string]any{"targetSha256": status.TargetSHA256, "health": status.Health, "stale": status.Stale, "decisionReason": status.DecisionReason}
+			row := map[string]any{"targetSha256": status.TargetSHA256, "mode": status.Mode, "health": status.Health, "stale": status.Stale, "decisionReason": status.DecisionReason}
 			if x := status.Evidence; x != nil {
 				row["checkedAt"] = x.CheckedAt
 				row["n"] = x.N
@@ -792,6 +861,9 @@ func (a *Automatic) Status(ctx context.Context, private bool) (map[string]any, e
 	if private {
 		out["state"] = st
 		out["runtime"] = r
+		if policies, err := a.Store.AutomaticPolicies(ctx); err == nil {
+			out["policies"] = policies
+		}
 		if r.ActiveRunID != "" {
 			if report, err := a.Store.Checks.Report(r.ActiveRunID); err == nil {
 				out["progress"] = map[string]any{"runId": report.RunID, "completed": report.Completed, "planned": report.Planned, "state": report.State}
@@ -817,6 +889,8 @@ func (r *AutomaticRuntime) syncControlRevision(revision uint64) bool {
 	r.RequestedID = ""
 	r.ForceFresh = map[string]bool{}
 	r.ClientCheckPending = false
+	r.Queue = nil
+	r.Generation = ""
 	for _, p := range r.Platforms {
 		p.Confirmation = nil
 		p.FailedChecks = 0

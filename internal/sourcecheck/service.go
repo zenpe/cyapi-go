@@ -43,6 +43,9 @@ type Report struct {
 type Runner interface {
 	Run(context.Context, Job) Result
 }
+type BatchRunner interface {
+	RunBatch(context.Context, BatchJob) []Result
+}
 type Service struct {
 	// Accessed only under the exclusive check lock.
 	recovered        map[string]os.FileInfo
@@ -224,7 +227,44 @@ func (p *PreparedRun) Run(ctx context.Context) (Report, error) {
 	var e error
 	index := 0
 	duplicates := newDuplicateResources(report.Samples)
+	batchRunner, canBatch := s.Runner.(BatchRunner)
+	batchIndex := 0
 	for _, script := range scripts {
+		if canBatch && len(enabled) > 1 {
+			for offset := 0; offset < len(enabled); offset += MaxBatchSamples {
+				if ctx.Err() != nil {
+					markCancellation(&report, ctx)
+					break
+				}
+				end := min(offset+MaxBatchSamples, len(enabled))
+				chunk := enabled[offset:end]
+				batchIndex++
+				b := BatchJob{Format: ProtocolVersion, ID: fmt.Sprintf("%s-b%d", report.RunID, batchIndex), ScriptPath: script.File.Path, ScriptSHA256: script.File.SHA256, Script: script.Content, Samples: chunk, Quality: "128k"}
+				observedAt := s.now()
+				results := batchRunner.RunBatch(ctx, b)
+				for _, result := range results {
+					if result.CheckedAt.IsZero() {
+						result.CheckedAt = observedAt
+					}
+					report.Results = append(report.Results, result)
+					duplicates.add(report.Results, len(report.Results)-1)
+					report.Completed++
+					if o.Progress != nil {
+						o.Progress(report.Results[len(report.Results)-1], report.Completed, report.Planned)
+					}
+				}
+				if ctx.Err() != nil {
+					markCancellation(&report, ctx)
+				}
+				if e = s.save(report); e != nil {
+					return report, e
+				}
+			}
+			if report.State != "running" {
+				break
+			}
+			continue
+		}
 		for _, sample := range enabled {
 			if ctx.Err() != nil {
 				markCancellation(&report, ctx)

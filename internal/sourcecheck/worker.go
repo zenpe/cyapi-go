@@ -34,6 +34,48 @@ func WorkerMain(ctx context.Context, input io.Reader, output io.Writer, allowUnc
 	result.Isolation = isolation
 	return json.NewEncoder(output).Encode(result)
 }
+
+// BatchWorkerMain runs up to MaxBatchSamples jobs for one script inside a single
+// isolated OS process while creating a fresh goja VM per sample. Each completed
+// sample is streamed immediately as one JSON line so cancellation preserves prior results.
+func BatchWorkerMain(ctx context.Context, input io.Reader, output io.Writer, allowUnconfined bool) error {
+	var b BatchJob
+	if e := decodeLimited(input, &b, MaxJobBytes); e != nil {
+		return fmt.Errorf("worker batch input: %w", e)
+	}
+	if e := b.validate(); e != nil {
+		return e
+	}
+	isolation, cleanup, e := isolateWorker(allowUnconfined)
+	if e != nil {
+		return e
+	}
+	defer cleanup()
+	enc := json.NewEncoder(output)
+	for i := range b.Samples {
+		item := b.item(i)
+		var r Result
+		if ctx.Err() != nil {
+			r = resultFor(item)
+			r.Outcome = OutcomeCanceled
+			r.FailureOrigin = "probe"
+			r.Reason = safe(ctx.Err())
+			r.Isolation = isolation
+			finalizeResult(&r)
+		} else {
+			client := newHTTPClient()
+			sampleCtx, cancel := context.WithTimeout(ctx, TaskTimeout)
+			r = executeJob(sampleCtx, item, client)
+			cancel()
+			client.CloseIdleConnections()
+			r.Isolation = isolation
+		}
+		if err := enc.Encode(r); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 func executeJob(ctx context.Context, j Job, client *http.Client) (r Result) {
 	r = resultFor(j)
 	defer func() {

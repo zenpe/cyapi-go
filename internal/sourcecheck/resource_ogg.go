@@ -14,6 +14,7 @@ func identifyOgg(data []byte, out *ResourceResult) {
 	out.Reason = "已发现 Ogg 容器，读取范围内尚无完整音轨证据"
 	var serial, sequence uint32
 	var rate, preSkip uint64
+	var ch int
 	var finalGranule uint64
 	var firstPacket []byte
 	packetOpen, ended := false, false
@@ -101,6 +102,7 @@ func identifyOgg(data []byte, out *ResourceResult) {
 					break
 				}
 				rate = uint64(binary.LittleEndian.Uint32(firstPacket[12:16]))
+				ch = int(firstPacket[11])
 				codec, headerPackets = "vorbis", 3
 			case len(firstPacket) >= 19 && string(firstPacket[:8]) == "OpusHead":
 				channels, family := firstPacket[9], firstPacket[18]
@@ -117,6 +119,7 @@ func identifyOgg(data []byte, out *ResourceResult) {
 					break
 				}
 				rate, preSkip = 48000, uint64(binary.LittleEndian.Uint16(firstPacket[10:12]))
+				ch = int(channels)
 				codec, headerPackets = "opus", 2
 			}
 			if codec == "" || rate == 0 || rate > 768000 {
@@ -125,6 +128,8 @@ func identifyOgg(data []byte, out *ResourceResult) {
 				return
 			}
 			out.Codec = codec
+			out.Channels = ch
+			out.SampleRateHz = int(rate)
 		}
 		ended = header[5]&4 != 0
 		if ended {

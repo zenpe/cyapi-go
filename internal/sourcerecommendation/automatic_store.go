@@ -35,12 +35,23 @@ type Plan struct {
 	Targets map[string]Target `json:"targets"`
 }
 type AutomaticState struct {
-	Format          int    `json:"format"`
-	CurrentPlanID   string `json:"currentPlanId"`
-	PreviousPlanID  string `json:"previousPlanId"`
-	Paused          bool   `json:"paused"`
-	ControlRevision uint64 `json:"controlRevision"`
-	DecisionID      string `json:"decisionId"`
+	Format          int               `json:"format"`
+	CurrentPlanID   string            `json:"currentPlanId"`
+	PreviousPlanID  string            `json:"previousPlanId"`
+	Paused          bool              `json:"paused"`
+	PlatformModes   map[string]string `json:"platformModes,omitempty"`
+	ControlRevision uint64            `json:"controlRevision"`
+	DecisionID      string            `json:"decisionId"`
+}
+
+func (st AutomaticState) Mode(platform string) string {
+	if st.Paused {
+		return "paused"
+	}
+	if m := st.PlatformModes[platform]; m == "paused" || m == "pinned" || m == "auto" {
+		return m
+	}
+	return "auto"
 }
 type Decision struct {
 	ID             string        `json:"id"`
@@ -58,7 +69,72 @@ type ControlInput struct {
 	ExpectedPlanID   string `json:"expectedPlanId"`
 	ExpectedRevision uint64 `json:"expectedControlRevision"`
 	Paused           bool   `json:"paused"`
+	Platform         string `json:"platform,omitempty"`
+	Mode             string `json:"mode,omitempty"`
 	FromPlanID       string `json:"fromPlanId"`
+}
+
+type SelectInput struct {
+	ExpectedPlanID   string `json:"expectedPlanId"`
+	ExpectedRevision uint64 `json:"expectedControlRevision"`
+	Platform         string `json:"platform"`
+	Path             string `json:"path"`
+	SHA256           string `json:"sha256"`
+	Mode             string `json:"mode,omitempty"`
+	Note             string `json:"note"`
+}
+
+type BlockRule struct {
+	Platform  string    `json:"platform"`
+	Scope     string    `json:"scope"`
+	Value     string    `json:"value"`
+	Note      string    `json:"note,omitempty"`
+	CreatedAt time.Time `json:"createdAt"`
+	Actor     string    `json:"actor"`
+}
+
+type PreferRule struct {
+	Platform  string    `json:"platform"`
+	Path      string    `json:"path"`
+	CreatedAt time.Time `json:"createdAt"`
+	Actor     string    `json:"actor"`
+}
+
+type Policies struct {
+	Format    int          `json:"format"`
+	Blocked   []BlockRule  `json:"blocked,omitempty"`
+	Preferred []PreferRule `json:"preferred,omitempty"`
+}
+
+type PolicyInput struct {
+	ExpectedPlanID   string `json:"expectedPlanId"`
+	ExpectedRevision uint64 `json:"expectedControlRevision"`
+	Action           string `json:"action"`
+	Platform         string `json:"platform"`
+	Scope            string `json:"scope,omitempty"`
+	Value            string `json:"value"`
+	Note             string `json:"note,omitempty"`
+}
+
+func (p Policies) IsBlocked(platform, path, sha256 string) bool {
+	for _, r := range p.Blocked {
+		if r.Platform != platform {
+			continue
+		}
+		if (r.Scope == "path" && r.Value == path) || (r.Scope == "sha256" && r.Value == sha256) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p Policies) IsPreferred(platform, path string) bool {
+	for _, r := range p.Preferred {
+		if r.Platform == platform && r.Path == path {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Store) autoPath(parts ...string) string {
@@ -182,7 +258,31 @@ func (s *Store) AutomaticControl(ctx context.Context, in ControlInput) (Automati
 	if st.CurrentPlanID != in.ExpectedPlanID || st.ControlRevision != in.ExpectedRevision {
 		return st, ErrConflict
 	}
-	st.Paused = in.Paused
+	if in.Platform != "" {
+		if in.Platform != "qq" && in.Platform != "netease" {
+			return st, ErrInvalid
+		}
+		mode := in.Mode
+		if mode == "" {
+			if in.Paused {
+				mode = "paused"
+			} else {
+				mode = "auto"
+			}
+		}
+		if mode != "auto" && mode != "pinned" && mode != "paused" {
+			return st, ErrInvalid
+		}
+		if st.PlatformModes == nil {
+			st.PlatformModes = map[string]string{}
+		}
+		if st.Paused && mode != "paused" {
+			return st, ErrConflict
+		}
+		st.PlatformModes[in.Platform] = mode
+	} else {
+		st.Paused = in.Paused
+	}
 	st.ControlRevision++
 	e = saveJSON(s.autoPath("state.json"), st)
 	return st, e
@@ -231,7 +331,14 @@ func (s *Store) AutomaticPublish(ctx context.Context, expected AutomaticState, p
 	if e != nil {
 		return st, e
 	}
-	if !enabled || st.Paused || st.ControlRevision != expected.ControlRevision || st.CurrentPlanID != expected.CurrentPlanID {
+	if !enabled || st.Mode(platform) != "auto" || st.ControlRevision != expected.ControlRevision || st.CurrentPlanID != expected.CurrentPlanID {
+		return st, ErrConflict
+	}
+	policies, e := s.policiesUnlocked()
+	if e != nil {
+		return st, e
+	}
+	if policies.IsBlocked(platform, candidate.Target.Path, candidate.Target.SHA256) {
 		return st, ErrConflict
 	}
 	plan := Plan{Targets: map[string]Target{}}
@@ -306,6 +413,9 @@ func (s *Store) AutomaticRollback(ctx context.Context, in ControlInput, actor in
 	if actor <= 0 {
 		return st, ErrInvalid
 	}
+	if in.Platform != "" && in.Platform != "qq" && in.Platform != "netease" {
+		return st, ErrInvalid
+	}
 	history, e := s.automaticHistory(st)
 	if e != nil {
 		return st, e
@@ -319,18 +429,206 @@ func (s *Store) AutomaticRollback(ctx context.Context, in ControlInput, actor in
 	if !found {
 		return st, ErrGone
 	}
-	plan, e := s.plan(in.FromPlanID)
+	oldPlan, e := s.plan(in.FromPlanID)
 	if e != nil {
 		return st, e
 	}
-	for _, t := range plan.Targets {
+	nextPlan := oldPlan
+	reason := "rollback_and_pause"
+	if in.Platform != "" {
+		target, ok := oldPlan.Targets[in.Platform]
+		if !ok {
+			return st, ErrGone
+		}
+		nextPlan = Plan{Targets: map[string]Target{}}
+		if st.CurrentPlanID != "" {
+			cur, err := s.plan(st.CurrentPlanID)
+			if err != nil {
+				return st, err
+			}
+			for k, v := range cur.Targets {
+				nextPlan.Targets[k] = v
+			}
+		}
+		nextPlan.Targets[in.Platform] = target
+		if st.PlatformModes == nil {
+			st.PlatformModes = map[string]string{}
+		}
+		st.PlatformModes[in.Platform] = "paused"
+		reason = "rollback_platform_" + in.Platform
+	} else {
+		st.Paused = true
+	}
+	for _, t := range nextPlan.Targets {
 		if _, e = s.archive(t.SHA256); e != nil {
 			return st, e
 		}
 	}
-	st.Paused = true
 	st.ControlRevision++
-	return s.commitPlan(st, plan, Decision{At: time.Now().UTC(), Actor: fmtActor(actor), Reason: "rollback_and_pause"})
+	return s.commitPlan(st, nextPlan, Decision{At: time.Now().UTC(), Actor: fmtActor(actor), Reason: reason})
+}
+
+func (s *Store) AutomaticSelect(ctx context.Context, in SelectInput, actor int64) (AutomaticState, error) {
+	unlock, e := s.lock(ctx)
+	if e != nil {
+		return AutomaticState{}, e
+	}
+	defer unlock()
+	st, e := s.automaticState()
+	if e != nil {
+		return st, e
+	}
+	if st.CurrentPlanID != in.ExpectedPlanID || st.ControlRevision != in.ExpectedRevision || st.Paused {
+		return st, ErrConflict
+	}
+	if actor <= 0 || (in.Platform != "qq" && in.Platform != "netease") || !hashPattern.MatchString(in.SHA256) || !strings.HasSuffix(in.Path, ".js") || len(in.Path) > 1024 {
+		return st, ErrInvalid
+	}
+	mode := in.Mode
+	if mode == "" {
+		mode = "pinned"
+	}
+	if mode != "pinned" && mode != "auto" {
+		return st, ErrInvalid
+	}
+	if s.Sources == nil {
+		return st, ErrUnavailable
+	}
+	plan := Plan{Targets: map[string]Target{}}
+	if st.CurrentPlanID != "" {
+		plan, e = s.plan(st.CurrentPlanID)
+		if e != nil {
+			return st, e
+		}
+	}
+	target := Target{Path: in.Path, SHA256: in.SHA256, Name: scriptName(in.Path)}
+	e = s.Sources.WithVerifiedScript(ctx, target.Path, target.SHA256, MaxScriptBytes, func(script sources.VerifiedScript) error {
+		return atomic(filepath.Join(s.ArchiveDirectory, target.SHA256+".js"), script.Content)
+	})
+	if e != nil {
+		return st, e
+	}
+	plan.Targets[in.Platform] = target
+	if st.PlatformModes == nil {
+		st.PlatformModes = map[string]string{}
+	}
+	st.PlatformModes[in.Platform] = mode
+	st.ControlRevision++
+	note := strings.TrimSpace(in.Note)
+	if note == "" {
+		note = "manual_select_" + in.Platform
+	}
+	st, e = s.commitPlan(st, plan, Decision{At: time.Now().UTC(), Actor: fmtActor(actor), Reason: note})
+	if e == nil {
+		_ = s.pruneAutomatic()
+	}
+	return st, e
+}
+
+func (s *Store) policiesUnlocked() (Policies, error) {
+	p := Policies{Format: 1}
+	e := automaticJSON(s.autoPath("policies.json"), &p)
+	if errors.Is(e, os.ErrNotExist) {
+		return Policies{Format: 1}, nil
+	}
+	if e != nil || p.Format != 1 {
+		return p, ErrUnavailable
+	}
+	return p, nil
+}
+
+func (s *Store) AutomaticPolicies(ctx context.Context) (Policies, error) {
+	unlock, e := s.lock(ctx)
+	if e != nil {
+		return Policies{}, e
+	}
+	defer unlock()
+	return s.policiesUnlocked()
+}
+
+func (s *Store) AutomaticUpdatePolicy(ctx context.Context, in PolicyInput, actor int64) (AutomaticState, Policies, error) {
+	unlock, e := s.lock(ctx)
+	if e != nil {
+		return AutomaticState{}, Policies{}, e
+	}
+	defer unlock()
+	st, e := s.automaticState()
+	if e != nil {
+		return st, Policies{}, e
+	}
+	if st.CurrentPlanID != in.ExpectedPlanID || st.ControlRevision != in.ExpectedRevision {
+		return st, Policies{}, ErrConflict
+	}
+	if actor <= 0 || (in.Platform != "qq" && in.Platform != "netease") || strings.TrimSpace(in.Value) == "" || len(in.Value) > 1024 {
+		return st, Policies{}, ErrInvalid
+	}
+	p, e := s.policiesUnlocked()
+	if e != nil {
+		return st, p, e
+	}
+	now := time.Now().UTC()
+	switch in.Action {
+	case "block":
+		if in.Scope != "path" && in.Scope != "sha256" {
+			return st, p, ErrInvalid
+		}
+		if in.Scope == "sha256" && !hashPattern.MatchString(in.Value) {
+			return st, p, ErrInvalid
+		}
+		exists := false
+		for i, r := range p.Blocked {
+			if r.Platform == in.Platform && r.Scope == in.Scope && r.Value == in.Value {
+				p.Blocked[i].Note = strings.TrimSpace(in.Note)
+				p.Blocked[i].CreatedAt = now
+				p.Blocked[i].Actor = fmtActor(actor)
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			p.Blocked = append(p.Blocked, BlockRule{Platform: in.Platform, Scope: in.Scope, Value: in.Value, Note: strings.TrimSpace(in.Note), CreatedAt: now, Actor: fmtActor(actor)})
+		}
+	case "unblock":
+		if in.Scope != "path" && in.Scope != "sha256" {
+			return st, p, ErrInvalid
+		}
+		kept := p.Blocked[:0]
+		for _, r := range p.Blocked {
+			if !(r.Platform == in.Platform && r.Scope == in.Scope && r.Value == in.Value) {
+				kept = append(kept, r)
+			}
+		}
+		p.Blocked = kept
+	case "prefer":
+		exists := false
+		for _, r := range p.Preferred {
+			if r.Platform == in.Platform && r.Path == in.Value {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			p.Preferred = append(p.Preferred, PreferRule{Platform: in.Platform, Path: in.Value, CreatedAt: now, Actor: fmtActor(actor)})
+		}
+	case "unprefer":
+		kept := p.Preferred[:0]
+		for _, r := range p.Preferred {
+			if !(r.Platform == in.Platform && r.Path == in.Value) {
+				kept = append(kept, r)
+			}
+		}
+		p.Preferred = kept
+	default:
+		return st, p, ErrInvalid
+	}
+	if e = saveJSON(s.autoPath("policies.json"), p); e != nil {
+		return st, p, e
+	}
+	st.ControlRevision++
+	if e = saveJSON(s.autoPath("state.json"), st); e != nil {
+		return st, p, e
+	}
+	return st, p, nil
 }
 func fmtActor(id int64) string { b, _ := json.Marshal(id); return "admin:" + string(b) }
 
@@ -341,6 +639,11 @@ func (s *Store) automaticReferences() (map[string]bool, []string, error) {
 	st, e := s.automaticState()
 	if e != nil {
 		return nil, nil, e
+	}
+	if _, err := os.Stat(s.autoPath("policies.json")); err == nil {
+		files = append(files, "policies.json")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, nil, err
 	}
 	if st.CurrentPlanID == "" {
 		if _, err := os.Stat(s.autoPath("state.json")); err == nil {

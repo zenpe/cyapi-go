@@ -21,5 +21,8 @@ func AssessAudioDuration(expected, observed int64) string {
 	if observed*100 < expected*80 && expected-observed > 15000 {
 		return "suspected_short_resource"
 	}
+	if observed*100 > expected*125 && observed-expected > 30000 {
+		return "suspected_long_resource"
+	}
 	return "no_short_duration_detected"
 }

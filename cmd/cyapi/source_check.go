@@ -15,11 +15,19 @@ import (
 
 func sourceProbeWorker(args []string) error {
 	allow := false
-	if len(args) > 0 {
-		if len(args) != 1 || args[0] != "--allow-unconfined-worker" {
+	batch := false
+	for _, arg := range args {
+		switch arg {
+		case "--allow-unconfined-worker":
+			allow = true
+		case "--batch":
+			batch = true
+		default:
 			return errors.New("invalid worker arguments")
 		}
-		allow = true
+	}
+	if batch {
+		return sourcecheck.BatchWorkerMain(context.Background(), os.Stdin, os.Stdout, allow)
 	}
 	return sourcecheck.WorkerMain(context.Background(), os.Stdin, os.Stdout, allow)
 }

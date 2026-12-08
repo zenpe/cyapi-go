@@ -37,7 +37,7 @@ func (h *Handler) automaticRoutes(routes map[string]http.HandlerFunc) {
 			}
 			switch action {
 			case "control":
-				if !h.automatic.Options.Enabled && !in.Paused {
+				if !h.automatic.Options.Enabled && !in.Paused && in.Mode != "paused" {
 					h.failure(w, sourcerecommendation.ErrConflict)
 					return
 				}
@@ -69,5 +69,33 @@ func (h *Handler) automaticRoutes(routes map[string]http.HandlerFunc) {
 				reply(w, 200, map[string]any{"state": state})
 			}
 		}
+	}
+	routes["POST /admin/source-recommendations/automatic/select"] = func(w http.ResponseWriter, r *http.Request) {
+		var in sourcerecommendation.SelectInput
+		if e := decode(w, r, &in); e != nil {
+			h.failure(w, e)
+			return
+		}
+		state, e := h.recommendations.AutomaticSelect(r.Context(), in, h.userID(r))
+		if e != nil {
+			h.failure(w, e)
+			return
+		}
+		h.automatic.CancelOwned()
+		reply(w, 200, map[string]any{"state": state})
+	}
+	routes["POST /admin/source-recommendations/automatic/policy"] = func(w http.ResponseWriter, r *http.Request) {
+		var in sourcerecommendation.PolicyInput
+		if e := decode(w, r, &in); e != nil {
+			h.failure(w, e)
+			return
+		}
+		state, policies, e := h.recommendations.AutomaticUpdatePolicy(r.Context(), in, h.userID(r))
+		if e != nil {
+			h.failure(w, e)
+			return
+		}
+		h.automatic.CancelOwned()
+		reply(w, 200, map[string]any{"state": state, "policies": policies})
 	}
 }

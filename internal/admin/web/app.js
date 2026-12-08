@@ -9,11 +9,11 @@
   const stateName = s => ({running:'检测中',completed:'已完成',canceled:'已取消',interrupted:'已中断',failed:'执行失败'}[s] || s);
   const date = s => s && !String(s).startsWith('0001-') ? new Date(s).toLocaleString('zh-CN',{hour12:false}) : '—';
   const duration = ms => ms == null ? '未核实' : `${Math.floor(ms/60000)}:${String(Math.floor(ms/1000)%60).padStart(2,'0')}`;
-  const outcomeName = s => ({failed:'检测失败',unverified:'资源未验证',recognized_audio:'资源结构可识别',suspected_short_resource:'疑似短音频',unsupported:'不支持',canceled:'已取消'}[s]||s);
+  const outcomeName = s => ({failed:'检测失败',unverified:'资源未验证',recognized_audio:'资源结构可识别',suspected_short_resource:'疑似短音频',suspected_promo_audio:'疑似推广或提示语音',unsupported:'不支持',canceled:'已取消'}[s]||s);
   const stageName = s => ({probe:'检测执行',sample:'测试样例',initialization:'初始化',resolution:'地址解析',resource:'资源检查'}[s]||s);
   const originName = s => ({probe:'检测环境或限制',sample:'测试样例',source:'脚本或上游接口',resource:'返回的资源'}[s]||s);
   const durationMethod = s => ({mp4_mdhd:'M4A 音轨元数据',mp3_xing:'MP3 Xing 帧数',mp3_vbri:'MP3 VBRI 帧数',mp3_complete_frames:'完整 MP3 逐帧时长',flac_streaminfo:'FLAC STREAMINFO',ogg_eos_granule:'完整 Ogg 结束页采样位置'}[s]||s||'尚无可靠时长依据');
-  const resourceReasonName = s => ({suspected_encrypted_resource:'疑似加密资源',format_evidence_incomplete:'读取范围内证据不足',unsupported_or_unknown_format:'暂不支持或未知格式',ogg_evidence_incomplete:'Ogg 音轨证据不足',ogg_codec_unsupported:'Ogg 编码暂未支持',ogg_multiple_streams_unsupported:'Ogg 多逻辑流暂未支持',ogg_invalid_structure:'Ogg 结构异常',ogg_checksum_mismatch:'Ogg 页校验失败',ogg_page_limit:'Ogg 检查预算不足',ogg_identification_limit:'Ogg 标识包超过预算'}[s]||s);
+  const resourceReasonName = s => ({suspected_encrypted_resource:'疑似加密资源',suspected_promo_audio:'疑似推广或提示语音',suspected_size_mismatch:'资源体积与预期不符',format_evidence_incomplete:'读取范围内证据不足',unsupported_or_unknown_format:'暂不支持或未知格式',ogg_evidence_incomplete:'Ogg 音轨证据不足',ogg_codec_unsupported:'Ogg 编码暂未支持',ogg_multiple_streams_unsupported:'Ogg 多逻辑流暂未支持',ogg_invalid_structure:'Ogg 结构异常',ogg_checksum_mismatch:'Ogg 页校验失败',ogg_page_limit:'Ogg 检查预算不足',ogg_identification_limit:'Ogg 标识包超过预算'}[s]||s);
   const durationAssessment = r => r.assessment==='suspected_short_resource'?'疑似短音频':r.assessment==='no_short_duration_detected'?'未发现明显偏短':'未核实';
   function reportSummary(results) {
     const summary = node('div', null, 'report-summary');
@@ -37,16 +37,20 @@
       const failed = count(result => outcome(result) === 'failed');
       const unknown = count(result => outcome(result) === 'unverified');
       const encrypted = count(result => result.resource.reasonCode === 'suspected_encrypted_resource');
-      const duplicate = count(result => result.resource.duplicateSampleIds?.length);
+      const duplicateFull = count(result => result.resource.duplicateSampleIds?.length && result.resource.duplicateBy !== 'payload_sha256');
+      const duplicatePartial = count(result => result.resource.duplicateSampleIds?.length && result.resource.duplicateBy === 'payload_sha256');
       const unsupported = count(result => outcome(result) === 'unsupported');
       const canceled = count(result => outcome(result) === 'canceled');
+      const dupParts = [];
+      if (duplicateFull) dupParts.push(`${duplicateFull} 项与其他歌曲样例返回相同完整文件`);
+      if (duplicatePartial) dupParts.push(`${duplicatePartial} 项与其他歌曲样例返回相同音频片段`);
       const text = `${platformName(platform)}：${recognized} 项结构可识别`
         + (short ? `（其中 ${short} 项疑似短音频）` : '')
         + `，${failed} 项失败，${unknown} 项资源未验证`
         + (encrypted ? `（其中 ${encrypted} 项疑似加密）` : '')
         + (unsupported ? `，${unsupported} 项不支持` : '')
         + (canceled ? `，${canceled} 项已取消` : '')
-        + (duplicate ? `；${duplicate} 项与其他歌曲样例返回相同完整文件，需核对` : '');
+        + (dupParts.length ? `；${dupParts.join('，')}，需核对` : '');
       summary.append(node('p', text));
     }
     summary.append(node('p', '本报告检查资源结构和时长，未进行解码验证，也未确认歌曲内容身份。', 'muted small'));
@@ -84,13 +88,30 @@
     $('source-count').textContent=overview.sources.length;$('tested-count').textContent=overview.sources.filter(x=>Object.keys(x.platforms).length>0).length;$('sample-count').textContent=samples.filter(x=>x.enabled).length;
     $('check-all').disabled=busy||!!overview.activeRunId||!overview.sources.length||!samples.some(x=>x.enabled);$('source-empty').hidden=rows.length>0;
     for(const row of rows){const tr=node('tr'),name=node('td');name.append(node('div',row.name,'source-name'),node('div',row.path,'subtext'));tr.append(name,healthCell(row.platforms.qq,row.path,'qq',row.sha256),healthCell(row.platforms.netease,row.path,'netease',row.sha256));const ops=node('td'),group=node('div',null,'actions');const check=button('检测',()=>start(row.path),'secondary');check.disabled=busy||!!overview.activeRunId||!samples.some(x=>x.enabled);group.append(check);group.append(button(recommendationState?.current?.scriptSha256===row.sha256?'已推荐':'设为推荐',()=>openPublish(row)));
+      if(automaticState?.enabled){
+        const policies=automaticState.policies||{};
+        for(const p of ['qq','netease']){
+          const isCur=automaticState.platforms?.[p]?.targetSha256===row.sha256;
+          const matchedBlocks=(policies.blocked||[]).filter(b=>b.platform===p&&((b.scope==='path'&&b.value===row.path)||(b.scope==='sha256'&&b.value===row.sha256)));
+          const isBlocked=matchedBlocks.length>0;
+          const isPref=(policies.preferred||[]).some(pr=>pr.platform===p&&pr.path===row.path);
+          const tag=p==='qq'?'QQ':'网易';
+          group.append(button(isCur?`已选${tag}`:`设${tag}`,()=>action(()=>automaticAction('select',{platform:p,path:row.path,sha256:row.sha256,mode:'pinned'}))));
+          group.append(button(isBlocked?`解封${tag}`:`屏蔽${tag}`,()=>action(async()=>{
+            if(!isBlocked){await automaticAction('policy',{action:'block',platform:p,scope:'path',value:row.path});return;}
+            for(const b of matchedBlocks){await automaticAction('policy',{action:'unblock',platform:p,scope:b.scope,value:b.value});}
+          })));
+          group.append(button(isPref?`取消${tag}置顶`:`置顶${tag}`,()=>action(()=>automaticAction('policy',{action:isPref?'unprefer':'prefer',platform:p,value:row.path}))));
+        }
+      }
       ops.append(group);tr.append(ops);$('source-rows').append(tr);}
   }
   function renderTask(){const id=overview?.activeRunId,run=overview?.runs.find(x=>x.runId===id);$('task-panel').hidden=!id;if(!id)return;$('task-title').textContent='正在检测';$('task-count').textContent=run?`${run.completed} / ${run.planned}`:'正在准备…';$('task-progress').max=run?.planned||1;$('task-progress').value=run?.completed||0;$('cancel-task').disabled=false;}
   function renderHistory(){$('history-list').replaceChildren();if(!overview.runs.length){$('history-list').append(node('p','暂无检测记录。选择音源并运行首次检测。','muted'));return;}
     for(const run of overview.runs){const row=node('div',null,'history-row'),meta=node('div');meta.append(node('span',stateName(run.state),'badge'),node('span',`${run.completed}/${run.planned}`),node('span',date(run.startedAt),'muted small'));row.append(meta,button('查看报告',()=>showReport(run.runId)));$('history-list').append(row);}}
   async function loadRecommendations(){const data=await api('/admin/source-recommendations');recommendationState=data;const current=data.current;$('recommendation-current').textContent=current.releaseId?`${current.originalName} · ${current.scriptSha256.slice(0,12)} · ${date(current.publishedAt)}`:'暂未发布推荐音源';$('recommendation-note').textContent='旧版客户端单脚本推荐。'+(data.enabled?'':'公共推荐入口尚未启用，请在服务配置启用 source_recommendation.enabled。 ')+(current.note||'');$('recommendation-history').replaceChildren();for(const item of data.history){const row=node('div',null,'history-row');row.append(node('span',`${item.originalName} · ${item.scriptSha256.slice(0,12)} · ${date(item.publishedAt)}`));if(item.releaseId!==current.releaseId)row.append(button('回退到此版本',()=>openPublish(item,true)));$('recommendation-history').append(row);}}
-  const automaticReasons={initial_source_selected:'已检测合格并发布',current_source_healthy:'当前推荐符合检查条件，继续使用',awaiting_failure_recheck:'当前推荐检查异常，等待一次复测',searching_replacement:'复测仍异常，正在寻找替代音源',replaced_after_failed_recheck:'已找到合格替代音源并发布',searching_initial_source:'正在寻找首个合格音源',no_eligible_source:'本轮未找到合格音源，等待下次搜索',probe_limited:'检测受到环境限制，保留当前推荐',insufficient_samples:'测试样例不足',publication_inputs_changed:'发布前输入已变化，重新检查',awaiting_check:'等待检查',rollback_and_pause:'回退并暂停',sustained_evidence_improvement:'历史版本：多轮证据改善'};
+  const automaticReasons={initial_source_selected:'已检测合格并发布',current_source_healthy:'当前推荐符合检查条件，继续使用',awaiting_failure_recheck:'当前推荐检查异常，等待一次复测',searching_replacement:'复测仍异常，正在寻找替代音源',replaced_after_failed_recheck:'已找到合格替代音源并发布',searching_initial_source:'正在寻找首个合格音源',no_eligible_source:'本轮未找到合格音源，等待下次搜索',probe_limited:'检测受到环境限制，保留当前推荐',insufficient_samples:'测试样例不足',publication_inputs_changed:'发布前输入已变化，重新检查',awaiting_check:'等待检查',rollback_and_pause:'回退并暂停',pinned_source_unhealthy:'人工指定源异常，等待人工处理',blocked_by_policy:'当前源已被屏蔽，等待替换',sustained_evidence_improvement:'历史版本：多轮证据改善'};
+  const platformModeLabel = m => ({auto:'自动维护',pinned:'人工指定',paused:'已暂停'}[m]||'自动维护');
   async function loadAutomatic(){
     automaticReasons.check_failed_retry_scheduled='本轮检查失败，已安排重试';
     automaticReasons.check_canceled='本轮已取消，等待下次巡检';
@@ -99,12 +120,21 @@
     if(data.enabled){const r=data.runtime||{}; $('automatic-mode').textContent+=` · 已完成 ${r.completedTasks||0} 项，资源读取 ${((r.resourceBytes||0)/1048576).toFixed(1)} MiB（不含脚本接口流量）`;if(data.progress)$('automatic-mode').textContent+=` · 当前批次 ${data.progress.completed}/${data.progress.planned}`;}
     $('automatic-platforms').replaceChildren();
     for(const platform of ['qq','netease']){
-      const h=data.platforms[platform],e=h.evidence,hasTarget=!!h.targetSha256,card=node('div');
-      card.append(node('h3',platformName(platform)),node('p',e?.target?.name||(hasTarget?'已发布，等待本轮检查':'暂未发布推荐')),
+      const h=data.platforms[platform],e=h.evidence,hasTarget=!!h.targetSha256,card=node('div'),mode=h.mode||'auto';
+      card.append(node('h3',`${platformName(platform)} · ${platformModeLabel(mode)}`),node('p',e?.target?.name||(hasTarget?'已发布，等待本轮检查':'暂未发布推荐')),
         node('p',e?`${e.p}/${e.n} 项符合资源检查条件 · ${e.v} 项有时长依据`:'尚无本轮检查证据','small'));
       if(hasTarget)card.append(node('p',`${({available:'有符合条件的资源',degraded:'检查异常',limited:'检查受限',unavailable:'待检查'})[h.health]||'待检查'}${e&&h.stale?' · 证据已过期':''}`,'small'));
       card.append(node('p',automaticReasons[h.decisionReason]||h.decisionReason||'等待检查','small'));
       card.append(node('p',hasTarget?`${h.failedChecks===1?'异常复测':'下次巡检'} ${date(h.nextCheck)}`:`下次候选搜索 ${date(data.runtime?.fullDue)}`,'small'));
+      if(data.enabled){
+        const acts=node('div',null,'actions');
+        const nextMode=mode==='paused'?'auto':'paused';
+        acts.append(button(mode==='paused'?'恢复此平台':'暂停此平台',()=>action(()=>automaticAction('control',{platform,mode:nextMode}))));
+        if(mode==='pinned')acts.append(button('切回自动',()=>action(()=>automaticAction('control',{platform,mode:'auto'}))));
+        acts.append(button('巡检此平台',()=>action(()=>automaticAction('check',{platform}))));
+        if(data.state?.previousPlanId)acts.append(button('回退此平台',()=>action(()=>automaticAction('rollback',{platform,fromPlanId:data.state.previousPlanId}))));
+        card.append(acts);
+      }
       $('automatic-platforms').append(card);
     }
     $('automatic-control').textContent=data.paused?'恢复自动维护':'暂停自动维护';$('automatic-control').disabled=!data.enabled;
@@ -145,11 +175,11 @@
         const init=({ok:'初始化成功',failed:'初始化失败',unsupported:'不支持',not_run:'未初始化'})[result.initialization]||result.initialization;
         const resolve=({ok:'已取得地址',failed:'解析失败',timeout:'解析超时',canceled:'已取消',not_run:'未解析'})[result.resolution]||result.resolution;
         const resource=({not_run:'资源未执行',recognized_audio:'资源结构可识别',invalid:'非音频资源',unreachable:'资源访问失败',unverified:'资源未验证'})[result.resource.status]||result.resource.status;
-        if(result.outcome)meta.append(node('span',outcomeName(result.outcome),`badge ${result.outcome==='failed'?'bad':result.outcome==='suspected_short_resource'?'warn':result.outcome==='recognized_audio'?'good':''}`));
+        if(result.outcome)meta.append(node('span',outcomeName(result.outcome),`badge ${result.outcome==='failed'||result.outcome==='suspected_promo_audio'?'bad':result.outcome==='suspected_short_resource'?'warn':result.outcome==='recognized_audio'?'good':''}`));
         meta.append(node('span',init,'badge'),node('span',resolve,'badge'),node('span',resource,'badge'));if(result.resource.assessment==='suspected_short_resource'&&!result.outcome)meta.append(node('span','疑似短音频','badge warn'));card.append(meta,node('p',`总耗时 ${result.elapsedMs} ms · 初始化 ${result.loadMs??'—'} ms · 解析 ${result.resolveMs??'—'} ms · 资源 ${result.resource.elapsedMs??'—'} ms`,'muted small'),node('p',`预期时长 ${duration(sample?.expectedDurationMs)} · 资源时长 ${duration(result.resource.durationMs)} · ${durationMethod(result.resource.durationMethod)}`,'muted small'));
         if(result.failureStage)card.append(node('p',`失败阶段：${stageName(result.failureStage)} · 归因：${originName(result.failureOrigin)||'未确定'}`,'small'));else if(result.failureOrigin)card.append(node('p',`检查归因：${originName(result.failureOrigin)}`,'small'));
         for(const issue of result.probeIssues||[])card.append(node('p',`检测限制：${issue}`,'warning small'));
-        if(result.resource.status!=='not_run'&&result.resolution==='ok'){const r=result.resource;card.append(node('div',`资源 ${r.host||'—'}${r.finalHost&&r.finalHost!==r.host?' → '+r.finalHost:''} · HTTP ${r.httpStatus||'—'} · ${r.contentType||'类型未记录'} · 已读 ${r.bytes??0} bytes${r.contentLength>0?'／响应 '+r.contentLength+' bytes':''}${r.readLimit?' · 已达采样上限':''}`,'resource-evidence'));card.append(node('div',`格式 ${r.format||'未识别'} · 编码 ${r.codec||'未确定'} · 特征 ${r.signature||'旧版未记录'}${r.contentRange?' · Range '+r.contentRange:''}`,'resource-evidence'));if(r.extension||r.headerHex)card.append(node('div',`资源后缀 ${r.extension||'未记录'}${r.headerHex?' · 文件头 '+r.headerHex:''}`,'resource-evidence'));card.append(node('p',`格式：${r.status==='recognized_audio'?'结构已识别':'未确认'} · 时长：${durationAssessment(r)} · 解码：未执行`,'small'));if(r.duplicateSampleIds?.length){const names=r.duplicateSampleIds.map(id=>report.samples.find(s=>s.id===id)?.title||id);card.append(node('p',`重复资源：与 ${names.join('、')} 返回相同完整文件（SHA256 一致），请核对歌曲内容。`,'warning small'));}if(r.sha256)card.append(node('div','完整资源 SHA256 '+r.sha256,'subtext'));if(r.reasonCode)card.append(node('div',`资源判定：${resourceReasonName(r.reasonCode)}（${r.reasonCode}）`,'subtext'));}
+        if(result.resource.status!=='not_run'&&result.resolution==='ok'){const r=result.resource;card.append(node('div',`资源 ${r.host||'—'}${r.finalHost&&r.finalHost!==r.host?' → '+r.finalHost:''} · HTTP ${r.httpStatus||'—'} · ${r.contentType||'类型未记录'} · 已读 ${r.bytes??0} bytes${r.contentLength>0?'／响应 '+r.contentLength+' bytes':''}${r.readLimit?' · 已达采样上限':''}`,'resource-evidence'));card.append(node('div',`格式 ${r.format||'未识别'} · 编码 ${r.codec||'未确定'} · 特征 ${r.signature||'旧版未记录'}${r.contentRange?' · Range '+r.contentRange:''}`,'resource-evidence'));if(r.extension||r.headerHex)card.append(node('div',`资源后缀 ${r.extension||'未记录'}${r.headerHex?' · 文件头 '+r.headerHex:''}`,'resource-evidence'));card.append(node('p',`格式：${r.status==='recognized_audio'?'结构已识别':'未确认'} · 时长：${durationAssessment(r)} · 解码：未执行`,'small'));if(r.duplicateSampleIds?.length){const names=r.duplicateSampleIds.map(id=>report.samples.find(s=>s.id===id)?.title||id);const dupLabel=r.duplicateBy==='payload_sha256'?'相同音频片段（PayloadSHA256 一致）':'相同完整文件（SHA256 一致）';card.append(node('p',`重复资源：与 ${names.join('、')} 返回${dupLabel}，请核对歌曲内容。`,'warning small'));}if(r.sha256)card.append(node('div','完整资源 SHA256 '+r.sha256,'subtext'));if(r.payloadSha256)card.append(node('div','音频片段 PayloadSHA256 '+r.payloadSha256,'subtext'));if(r.reasonCode)card.append(node('div',`资源判定：${resourceReasonName(r.reasonCode)}（${r.reasonCode}）`,'subtext'));}
         if(result.runId)card.append(node('p',`检测批次 ${result.runId}`,'subtext'));if(result.reason)card.append(node('pre',result.reason));card.append(node('p',`脚本 ${result.scriptSha256} · 检测器 ${result.probeVersion}`,'subtext'));for(const req of result.http||[]){card.append(node('div',`${req.method||''} ${req.host||''} · HTTP ${req.status??'—'} · ${req.elapsedMs} ms${req.businessMessage?' · '+req.businessMessage:''}${req.error?' · '+req.error:''}`,'http-line'));}$('report-results').append(card);}
       if(!report.results.length)$('report-results').append(node('p','任务正在准备，稍后刷新查看结果。','muted'));
     }catch(e){if(sequence!==reportSequence||selectedReport!==id||selectedPath!==path)return;$('report-results').replaceChildren(node('p',evidence&&e.status===404?'引用的报告已清理，请刷新总览。':e.message,'error'));}}

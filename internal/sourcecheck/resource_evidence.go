@@ -53,14 +53,26 @@ func newDuplicateResources(samples []Sample) *duplicateResources {
 
 func (d *duplicateResources) add(results []Result, index int) {
 	r := &results[index]
-	if !r.Resource.Complete || r.Resource.SHA256 == "" || r.Resolution != "ok" {
+	if r.Resolution != "ok" {
+		return
+	}
+	hashKey := ""
+	dupBy := ""
+	switch {
+	case r.Resource.PayloadSHA256 != "":
+		hashKey = "p:" + r.Resource.PayloadSHA256
+		dupBy = "payload_sha256"
+	case r.Resource.Complete && r.Resource.SHA256 != "":
+		hashKey = "f:" + r.Resource.SHA256
+		dupBy = "sha256"
+	default:
 		return
 	}
 	sample, ok := d.samples[r.SampleID]
 	if !ok {
 		return
 	}
-	key := r.ScriptPath + ":" + r.ScriptSHA256 + ":" + r.Platform + ":" + r.Quality + ":" + r.Resource.SHA256
+	key := r.ScriptPath + ":" + r.ScriptSHA256 + ":" + r.Platform + ":" + r.Quality + ":" + hashKey
 	for _, previous := range d.groups[key] {
 		other := &results[previous]
 		otherSample := d.samples[other.SampleID]
@@ -68,7 +80,9 @@ func (d *duplicateResources) add(results []Result, index int) {
 			continue
 		}
 		r.Resource.DuplicateSampleIDs = append(r.Resource.DuplicateSampleIDs, other.SampleID)
+		r.Resource.DuplicateBy = dupBy
 		other.Resource.DuplicateSampleIDs = append(other.Resource.DuplicateSampleIDs, r.SampleID)
+		other.Resource.DuplicateBy = dupBy
 	}
 	d.groups[key] = append(d.groups[key], index)
 }

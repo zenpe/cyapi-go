@@ -70,7 +70,17 @@ func checkResource(ctx context.Context, client *http.Client, raw string, expecte
 		out.ReasonCode = "unsupported_content_encoding"
 		return
 	}
-	data, stop, e := readResource(resp.Body, func(n int) error { return accountDecoded(client, n) }, out.ContentType)
+	data, stop, e := readResourceWithEarlyStop(resp.Body, func(n int) error { return accountDecoded(client, n) }, out.ContentType, func(prefix []byte) bool {
+		if len(prefix) < 128<<10 {
+			return false
+		}
+		var probe ResourceResult
+		identifyAudio(prefix, &probe)
+		if probe.Status != "recognized_audio" || probe.DurationMS == nil {
+			return false
+		}
+		return len(audioPayloadWindow(prefix, probe.Format)) >= 64<<10
+	})
 	out.Bytes = len(data)
 	out.ReadStop = stop
 	out.ReadLimit = stop == "read_limit"
@@ -98,12 +108,22 @@ func checkResource(ctx context.Context, client *http.Client, raw string, expecte
 	if out.DurationMS != nil && expected != nil {
 		out.Assessment = music.AssessAudioDuration(*expected, *out.DurationMS)
 	}
+	if out.Status == "recognized_audio" {
+		if w := audioPayloadWindow(data, out.Format); len(w) > 0 {
+			out.PayloadSHA256 = digest(w)
+		}
+		assessPromoAndSize(expected, &out)
+	}
 	return
 }
 
 // One response, one global cap. Successful audio keeps the full evidence path:
 // hashes, complete MP3 frames and Ogg/MP4 tail metadata must not be skipped.
 func readResource(body io.Reader, account func(int) error, contentType string) ([]byte, string, error) {
+	return readResourceWithEarlyStop(body, account, contentType, nil)
+}
+
+func readResourceWithEarlyStop(body io.Reader, account func(int) error, contentType string, earlyStop func([]byte) bool) ([]byte, string, error) {
 	var data bytes.Buffer
 	chunk := make([]byte, 64<<10)
 	for data.Len() < maxBytes {
@@ -119,8 +139,13 @@ func readResource(body io.Reader, account func(int) error, contentType string) (
 		if err != nil {
 			return data.Bytes(), "read_error", err
 		}
-		if data.Len()%len(chunk) == 0 && nonAudioPrefix(data.Bytes(), contentType) {
-			return data.Bytes(), "non_audio_response", nil
+		if data.Len()%len(chunk) == 0 {
+			if nonAudioPrefix(data.Bytes(), contentType) {
+				return data.Bytes(), "non_audio_response", nil
+			}
+			if earlyStop != nil && earlyStop(data.Bytes()) {
+				return data.Bytes(), "prefix_verified", nil
+			}
 		}
 	}
 	return data.Bytes(), "read_limit", nil
@@ -169,6 +194,8 @@ func identifyAudio(data []byte, out *ResourceResult) {
 			out.Format = "flac"
 			out.Codec = "flac"
 			out.Signature = "flac_streaminfo"
+			out.SampleRateHz = int(rate)
+			out.Channels = int((data[20]>>1)&7) + 1
 			ms := samples * 1000 / rate
 			out.DurationMS = &ms
 			out.DurationMethod = "flac_streaminfo"
@@ -189,17 +216,20 @@ func identifyAudio(data []byte, out *ResourceResult) {
 		}
 	}
 	for off := start; off+4 <= len(data) && off < start+4096; off++ {
-		size, rate, samples, side := mp3Frame(data[off:])
+		size, rate, samples, side, ch, kbps := mp3FrameInfo(data[off:])
 		if size == 0 || off+size+4 > len(data) {
 			continue
 		}
-		next, _, _, _ := mp3Frame(data[off+size:])
+		next, _, _, _, _, _ := mp3FrameInfo(data[off+size:])
 		if next == 0 {
 			continue
 		}
 		out.Status = "recognized_audio"
 		out.Format = "mp3"
 		out.Codec = "mp3"
+		out.Channels = ch
+		out.SampleRateHz = rate
+		out.BitrateKbps = kbps
 		out.Signature = "consecutive_mpeg_audio_frames"
 		xing := off + 4 + side
 		if data[off+1]&1 == 0 {
@@ -230,6 +260,11 @@ func identifyAudio(data []byte, out *ResourceResult) {
 
 // MPEG layer III only. Require a second valid frame before calling it audio.
 func mp3Frame(b []byte) (size, rate, samples, side int) {
+	size, rate, samples, side, _, _ = mp3FrameInfo(b)
+	return
+}
+
+func mp3FrameInfo(b []byte) (size, rate, samples, side, channels, kbps int) {
 	if len(b) < 4 || b[0] != 255 || b[1]&224 != 224 || b[1]&6 != 2 {
 		return
 	}
@@ -255,13 +290,127 @@ func mp3Frame(b []byte) (size, rate, samples, side int) {
 			rate /= 2
 		}
 	}
+	channels = 2
 	if b[3]>>6 == 3 {
+		channels = 1
 		if version == 3 {
 			side = 17
 		} else {
 			side = 9
 		}
 	}
-	size = coefficient*bits[bi]/rate + int((b[2]>>1)&1)
+	kbps = bits[bi]
+	size = coefficient*kbps/rate + int((b[2]>>1)&1)
 	return
+}
+
+// audioPayloadWindow skips container/ID3 headers and trailing tags so dynamic
+// metadata or padding cannot defeat duplicate-audio detection.
+func audioPayloadWindow(data []byte, format string) []byte {
+	start, end := 0, len(data)
+	switch format {
+	case "mp3":
+		if end >= 10 && string(data[:3]) == "ID3" {
+			valid := true
+			for _, v := range data[6:10] {
+				if v&128 != 0 {
+					valid = false
+					break
+				}
+			}
+			if valid {
+				start = 10 + int(data[6])<<21 + int(data[7])<<14 + int(data[8])<<7 + int(data[9])
+				if data[3] == 4 && data[5]&16 != 0 {
+					start += 10
+				}
+			}
+		}
+		if end-start >= 128 && bytes.Equal(data[end-128:end-125], []byte("TAG")) {
+			end -= 128
+		}
+	case "flac":
+		if end >= 4 && string(data[:4]) == "fLaC" {
+			pos := 4
+			for pos+4 <= end {
+				last := data[pos]&128 != 0
+				blockLen := int(data[pos+1])<<16 | int(data[pos+2])<<8 | int(data[pos+3])
+				pos += 4 + blockLen
+				if last {
+					break
+				}
+			}
+			start = pos
+		}
+	case "ogg", "m4a":
+		if end > 4096 {
+			start = 4096
+		}
+	}
+	if start < 0 || start >= end {
+		return nil
+	}
+	body := data[start:end]
+	if len(body) < 1024 {
+		return nil
+	}
+	if len(body) > 64<<10 {
+		body = body[:64<<10]
+	}
+	return body
+}
+
+func assessPromoAndSize(expected *int64, out *ResourceResult) {
+	if out.Channels == 1 {
+		out.PromoDetected = true
+		out.ReasonCode = "suspected_promo_audio"
+		out.Reason = "音频为单声道，疑似推广或提示语音"
+		return
+	}
+	if out.SampleRateHz > 0 && out.SampleRateHz < 44100 {
+		out.PromoDetected = true
+		out.ReasonCode = "suspected_promo_audio"
+		out.Reason = "音频采样率低于 44.1kHz，疑似推广或降级语音"
+		return
+	}
+	if out.Complete && out.DurationMS != nil && *out.DurationMS > 0 {
+		avgKbps := int(int64(out.Bytes) * 8 / *out.DurationMS)
+		if avgKbps > 0 && avgKbps <= 48 {
+			out.PromoDetected = true
+			out.ReasonCode = "suspected_promo_audio"
+			out.Reason = "音频平均码率过低，疑似推广或提示语音"
+			return
+		}
+	}
+	if out.DurationMS == nil && expected != nil && *expected > 0 {
+		total := int64(0)
+		if out.HTTPStatus == http.StatusPartialContent {
+			if size, ok := contentRangeTotal(out.ContentRange); ok {
+				total = size
+			}
+		} else if out.Complete {
+			total = int64(out.Bytes)
+		} else if out.ContentLength > 0 {
+			total = out.ContentLength
+		}
+		if total > 0 {
+			if estKbps := total * 8 / *expected; estKbps < 32 {
+				out.PromoDetected = true
+				out.Assessment = "suspected_short_resource"
+				out.ReasonCode = "suspected_size_mismatch"
+				out.Reason = "资源体积明显小于预期歌曲时长，疑似推广语音或截断资源"
+			}
+		}
+	}
+}
+
+func contentRangeTotal(header string) (int64, bool) {
+	if header == "" {
+		return 0, false
+	}
+	_, totalStr, ok := strings.Cut(header, "/")
+	if !ok || totalStr == "*" {
+		return 0, false
+	}
+	total, err := strconv.ParseInt(strings.TrimSpace(totalStr), 10, 64)
+	return total, err == nil && total > 0
 }
