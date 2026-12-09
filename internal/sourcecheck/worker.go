@@ -36,8 +36,9 @@ func WorkerMain(ctx context.Context, input io.Reader, output io.Writer, allowUnc
 }
 
 // BatchWorkerMain runs up to MaxBatchSamples jobs for one script inside a single
-// isolated OS process while creating a fresh goja VM per sample. Each completed
-// sample is streamed immediately as one JSON line so cancellation preserves prior results.
+// isolated OS process, optimistically reusing the initialized goja VM across
+// samples (falling back to a fresh VM if a reused sample fails) and honoring
+// fail-fast thresholds when configured.
 func BatchWorkerMain(ctx context.Context, input io.Reader, output io.Writer, allowUnconfined bool) error {
 	var b BatchJob
 	if e := decodeLimited(input, &b, MaxJobBytes); e != nil {
@@ -51,24 +52,81 @@ func BatchWorkerMain(ctx context.Context, input io.Reader, output io.Writer, all
 		return e
 	}
 	defer cleanup()
+	return runBatch(ctx, b, output, isolation, func() *http.Client { return newHTTPClientForHosts(b.BlockedHosts) })
+}
+
+func runBatch(ctx context.Context, b BatchJob, output io.Writer, isolation string, newClient func() *http.Client) error {
 	enc := json.NewEncoder(output)
+	var cached *session
+	defer func() {
+		if cached != nil {
+			cached.close()
+		}
+	}()
+	passed := 0
 	for i := range b.Samples {
 		item := b.item(i)
-		var r Result
+		remaining := len(b.Samples) - i
+		if b.MinPositive > 0 && passed+remaining < b.MinPositive {
+			r := resultFor(item)
+			r.FailureOrigin = "source"
+			r.Reason = "fail_fast_skipped: threshold unreachable"
+			r.Isolation = isolation
+			finalizeResult(&r)
+			if err := enc.Encode(r); err != nil {
+				return err
+			}
+			continue
+		}
 		if ctx.Err() != nil {
-			r = resultFor(item)
+			r := resultFor(item)
 			r.Outcome = OutcomeCanceled
 			r.FailureOrigin = "probe"
 			r.Reason = safe(ctx.Err())
 			r.Isolation = isolation
 			finalizeResult(&r)
+			if err := enc.Encode(r); err != nil {
+				return err
+			}
+			continue
+		}
+		started := time.Now()
+		client := newClient()
+		var r Result
+		if cached == nil {
+			s, initRes, ok := initSession(ctx, item, client)
+			if !ok {
+				r = initRes
+				r.Isolation = isolation
+			} else {
+				cached = s
+				r = resolveInSession(ctx, cached, client, item, initRes)
+				r.Isolation = isolation
+			}
 		} else {
-			client := newHTTPClient()
-			sampleCtx, cancel := context.WithTimeout(ctx, TaskTimeout)
-			r = executeJob(sampleCtx, item, client)
-			cancel()
-			client.CloseIdleConnections()
+			resetErr := cached.resetForSample(client)
+			if resetErr == nil {
+				r = resolveInSession(ctx, cached, client, item, resultFor(item))
+			}
+			if resetErr != nil || (ctx.Err() == nil && r.Initialization == "ok" && r.Resource.Status != "recognized_audio") {
+				cached.close()
+				cached = nil
+				client.CloseIdleConnections()
+				client = newClient()
+				s, initRes, ok := initSession(ctx, item, client)
+				if ok {
+					cached = s
+					r = resolveInSession(ctx, cached, client, item, initRes)
+				} else {
+					r = initRes
+				}
+			}
 			r.Isolation = isolation
+		}
+		r.ElapsedMS = time.Since(started).Milliseconds()
+		client.CloseIdleConnections()
+		if ClassifyResult(r) == OutcomeRecognized {
+			passed++
 		}
 		if err := enc.Encode(r); err != nil {
 			return err
@@ -76,50 +134,58 @@ func BatchWorkerMain(ctx context.Context, input io.Reader, output io.Writer, all
 	}
 	return nil
 }
+
 func executeJob(ctx context.Context, j Job, client *http.Client) (r Result) {
+	ctx, cancel := context.WithTimeout(ctx, TaskTimeout)
+	defer cancel()
+	s, initRes, ok := initSession(ctx, j, client)
+	if !ok {
+		return initRes
+	}
+	defer s.close()
+	return resolveInSession(ctx, s, client, j, initRes)
+}
+
+func initSession(ctx context.Context, j Job, client *http.Client) (s *session, r Result, ok bool) {
 	r = resultFor(j)
-	defer func() {
-		if errors.Is(ctx.Err(), context.Canceled) {
-			r.Outcome = OutcomeCanceled
-		}
-		finalizeResult(&r)
-	}()
 	started := time.Now()
 	defer func() {
-		r.ElapsedMS = time.Since(started).Milliseconds()
+		if !ok {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				r.Outcome = OutcomeCanceled
+			}
+			finalizeResult(&r)
+		}
+	}()
+	defer func() {
 		if p := recover(); p != nil {
+			ok = false
+			if s != nil {
+				s.close()
+				s = nil
+			}
 			r.FailureOrigin = "probe"
 			r.Reason = "worker panic: " + safe(p)
+			r.ElapsedMS = time.Since(started).Milliseconds()
 		}
 	}()
 	if err := j.validate(); err != nil {
 		r.FailureOrigin = "sample"
 		r.Reason = safe(err)
-		return
+		return nil, r, false
 	}
 	if !utf8.Valid(j.Script) {
 		r.FailureOrigin = "probe"
 		r.Reason = "unsupported script encoding; UTF-8 required"
-		return
+		return nil, r, false
 	}
-	s, e := newSession(ctx, client)
+	var e error
+	s, e = newSession(ctx, client)
 	if e != nil {
 		r.FailureOrigin = "probe"
 		r.Reason = safe(e)
-		return
+		return nil, r, false
 	}
-	defer s.close()
-	defer func() {
-		r.HTTP = s.events
-		seen := map[string]bool{}
-		for _, event := range s.events {
-			msg := str(event["error"])
-			if (strings.Contains(msg, "probe_policy") || strings.Contains(msg, "probe_limit")) && !seen[msg] {
-				r.ProbeIssues = append(r.ProbeIssues, safe(msg))
-				seen[msg] = true
-			}
-		}
-	}()
 	fail := func(e error, origin string) {
 		r.Reason = safe(e)
 		r.FailureOrigin = origin
@@ -127,15 +193,19 @@ func executeJob(ctx context.Context, j Job, client *http.Client) (r Result) {
 			r.FailureOrigin = "probe"
 			r.Outcome = OutcomeCanceled
 		}
-		if strings.Contains(r.Reason, "probe_limit") || strings.Contains(r.Reason, "probe_policy") || strings.Contains(r.Reason, "JS execution budget") {
+		if strings.Contains(r.Reason, "probe_limit") || strings.Contains(r.Reason, "probe_policy") || strings.Contains(r.Reason, "probe_breaker") || strings.Contains(r.Reason, "JS execution budget") {
 			r.FailureOrigin = "probe"
 		}
+		recordHTTP(&r, s.events)
+		r.ElapsedMS = time.Since(started).Milliseconds()
+		s.close()
+		s = nil
 	}
 	info := map[string]any{"name": annotation(string(j.Script), "name"), "version": annotation(string(j.Script), "version"), "author": annotation(string(j.Script), "author"), "description": annotation(string(j.Script), "description"), "scriptBase64": base64.StdEncoding.EncodeToString(j.Script)}
 	r.Initialization = "failed"
 	if e = s.eval("script-info", "__lx_setScriptInfo__("+jsJSON(info)+")"); e != nil {
 		fail(e, "probe")
-		return
+		return nil, r, false
 	}
 	e = s.eval(j.ScriptPath, "(function(){\n"+string(j.Script)+"\n})();")
 	if e == nil {
@@ -144,13 +214,45 @@ func executeJob(ctx context.Context, j Job, client *http.Client) (r Result) {
 	r.LoadMS = time.Since(started).Milliseconds()
 	if e != nil {
 		fail(e, "source")
-		return
+		return nil, r, false
 	}
 	if s.ready["status"] == false {
 		fail(fmt.Errorf("initialization rejected: %s", safe(s.ready["message"])), "source")
-		return
+		return nil, r, false
 	}
 	r.Initialization = "ok"
+	return s, r, true
+}
+
+func resolveInSession(ctx context.Context, s *session, client *http.Client, j Job, base Result) (r Result) {
+	r = base
+	started := time.Now()
+	r.Initialization = "ok"
+	defer func() {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			r.Outcome = OutcomeCanceled
+		}
+		finalizeResult(&r)
+	}()
+	defer func() {
+		if p := recover(); p != nil {
+			r.FailureOrigin = "probe"
+			r.Reason = "worker panic: " + safe(p)
+		}
+		r.ElapsedMS = r.LoadMS + time.Since(started).Milliseconds()
+	}()
+	defer func() { recordHTTP(&r, s.events) }()
+	fail := func(e error, origin string) {
+		r.Reason = safe(e)
+		r.FailureOrigin = origin
+		if errors.Is(e, context.Canceled) {
+			r.FailureOrigin = "probe"
+			r.Outcome = OutcomeCanceled
+		}
+		if strings.Contains(r.Reason, "probe_limit") || strings.Contains(r.Reason, "probe_policy") || strings.Contains(r.Reason, "probe_breaker") || strings.Contains(r.Reason, "JS execution budget") {
+			r.FailureOrigin = "probe"
+		}
+	}
 	platform, ok := obj(s.ready["sources"])[j.Sample.source()]
 	if !ok {
 		r.Initialization = "unsupported"
@@ -173,10 +275,11 @@ func executeJob(ctx context.Context, j Job, client *http.Client) (r Result) {
 	}
 	s.cpu = 1500 * time.Millisecond
 	s.deadline = time.Now().Add(12 * time.Second)
+	s.requestKey = j.ID
 	req := map[string]any{"requestKey": j.ID, "source": j.Sample.source(), "action": "musicUrl", "info": map[string]any{"musicInfo": j.Sample.lxMusicInfo(), "type": j.Quality}}
 	resolveStart := time.Now()
 	r.Resolution = "failed"
-	e = s.eval("resolve", "__lx_sendRequest__("+jsJSON(req)+")")
+	e := s.eval("resolve", "__lx_sendRequest__("+jsJSON(req)+")")
 	if e == nil {
 		e = s.pump(func() bool { return s.response != nil })
 	}
@@ -214,4 +317,16 @@ func executeJob(ctx context.Context, j Job, client *http.Client) (r Result) {
 		}
 	}
 	return
+}
+
+func recordHTTP(r *Result, events []map[string]any) {
+	r.HTTP = events
+	seen := map[string]bool{}
+	for _, event := range events {
+		msg := str(event["error"])
+		if (strings.Contains(msg, "probe_policy") || strings.Contains(msg, "probe_limit") || strings.Contains(msg, "probe_breaker")) && !seen[msg] {
+			r.ProbeIssues = append(r.ProbeIssues, safe(msg))
+			seen[msg] = true
+		}
+	}
 }

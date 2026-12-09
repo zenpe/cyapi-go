@@ -12,11 +12,22 @@ import (
 //go:embed sandbox/*.js sandbox/LICENSE.flutter_js
 var bridgeFiles embed.FS
 
+type callbackQueue struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	jobs   chan func() error
+}
+
+func newCallbackQueue(parent context.Context) *callbackQueue {
+	ctx, cancel := context.WithCancel(parent)
+	return &callbackQueue{ctx: ctx, cancel: cancel, jobs: make(chan func() error, 256)}
+}
+
 type session struct {
+	*callbackQueue
+	parent     context.Context
+	requestKey string
 	vm         *goja.Runtime
-	ctx        context.Context
-	cancel     context.CancelFunc
-	jobs       chan func() error
 	ready      map[string]any
 	response   map[string]any
 	asyncError string
@@ -30,8 +41,7 @@ type session struct {
 }
 
 func newSession(parent context.Context, client *http.Client) (*session, error) {
-	ctx, cancel := context.WithTimeout(parent, TaskTimeout)
-	s := &session{vm: goja.New(), ctx: ctx, cancel: cancel, jobs: make(chan func() error, 256), timers: map[int]*time.Timer{}, requests: map[string]context.CancelFunc{}, utilities: map[string]int{}, client: client, deadline: time.Now().Add(12 * time.Second), cpu: 5 * time.Second}
+	s := &session{vm: goja.New(), parent: parent, callbackQueue: newCallbackQueue(parent), timers: map[int]*time.Timer{}, requests: map[string]context.CancelFunc{}, utilities: map[string]int{}, client: client, deadline: time.Now().Add(12 * time.Second), cpu: 5 * time.Second}
 	s.vm.SetMaxCallStackSize(2000)
 	s.vm.Set("console", map[string]any{"log": func(...any) {}, "warn": func(...any) {}, "error": func(...any) {}})
 	s.vm.Set("__lx_native_send__", func(call goja.FunctionCall) goja.Value {
@@ -56,6 +66,28 @@ func newSession(parent context.Context, client *http.Client) (*session, error) {
 	}
 	return s, nil
 }
+func (s *session) resetForSample(client *http.Client) error {
+	for id, t := range s.timers {
+		t.Stop()
+		delete(s.timers, id)
+	}
+	for id, c := range s.requests {
+		c()
+		delete(s.requests, id)
+	}
+	s.cancel()
+	s.callbackQueue = newCallbackQueue(s.parent)
+	s.requestKey = ""
+	s.response = nil
+	s.asyncError = ""
+	s.events = nil
+	s.utilities = map[string]int{}
+	s.client = client
+	s.cpu = 1500 * time.Millisecond
+	s.deadline = time.Now().Add(12 * time.Second)
+	return s.eval("sample-reset", "__lx_clearSampleCallbacks__()")
+}
+
 func (s *session) close() {
 	s.cancel()
 	for _, t := range s.timers {
@@ -76,7 +108,7 @@ func (s *session) eval(name, code string) error {
 	s.vm.ClearInterrupt()
 	return err
 }
-func (s *session) post(fn func() error) {
+func (s *callbackQueue) post(fn func() error) {
 	select {
 	case s.jobs <- fn:
 	case <-s.ctx.Done():
@@ -110,7 +142,9 @@ func (s *session) bridge(name string, value any) {
 	case "lxOnInited":
 		s.ready = a
 	case "lxOnResponse":
-		s.response = a
+		if s.requestKey != "" && str(a["requestKey"]) == s.requestKey {
+			s.response = a
+		}
 	case "lxOnError":
 		s.asyncError = safe(value)
 	case "lxSetTimeout":
@@ -126,8 +160,9 @@ func (s *session) bridge(name string, value any) {
 		if t := s.timers[id]; t != nil {
 			t.Stop()
 		}
+		queue := s.callbackQueue
 		s.timers[id] = time.AfterFunc(delay, func() {
-			s.post(func() error { delete(s.timers, id); return s.eval("timer", fmt.Sprintf("__lx_fireTimer__(%d)", id)) })
+			queue.post(func() error { delete(s.timers, id); return s.eval("timer", fmt.Sprintf("__lx_fireTimer__(%d)", id)) })
 		})
 	case "lxClearTimeout":
 		id := int(num(a["timerId"]))
@@ -156,11 +191,12 @@ func (s *session) bridge(name string, value any) {
 			old()
 		}
 		s.requests[id] = cancel
+		client, queue := s.client, s.callbackQueue
 		go func() {
-			result, event := performHTTP(ctx, s.client, str(a["url"]), opts)
+			result, event := performHTTP(ctx, client, str(a["url"]), opts)
 			cancel()
 			result["requestId"] = id
-			s.post(func() error {
+			queue.post(func() error {
 				delete(s.requests, id)
 				s.events = append(s.events, event)
 				return s.eval("http-callback", "__lx_handleHttpResponse__("+jsJSON(result)+")")

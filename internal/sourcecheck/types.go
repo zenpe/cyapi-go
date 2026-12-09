@@ -123,6 +123,8 @@ type BatchJob struct {
 	Script       []byte   `json:"script"`
 	Samples      []Sample `json:"samples"`
 	Quality      string   `json:"quality"`
+	MinPositive  int      `json:"minPositive,omitempty"`
+	BlockedHosts []string `json:"blockedHosts,omitempty"`
 }
 
 func (b BatchJob) validate() error {

@@ -50,6 +50,7 @@ func TestProductionLXRawGzipMultipartContract(t *testing.T) {
 	if e := s.eval("contract", code); e != nil {
 		t.Fatal(e)
 	}
+	s.requestKey = "test"
 	if e := s.eval("request", `__lx_sendRequest__({requestKey:'test',source:'tx',action:'musicUrl',info:{musicInfo:{},type:'128k'}})`); e != nil {
 		t.Fatal(e)
 	}

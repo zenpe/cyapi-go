@@ -27,7 +27,7 @@ func checkResource(ctx context.Context, client *http.Client, raw string, expecte
 	}
 	out.Host = u.Hostname()
 	out.Extension = resourceExtension(u)
-	req, e := http.NewRequestWithContext(ctx, "GET", raw, nil)
+	req, e := http.NewRequestWithContext(withoutDomainBreaker(ctx), "GET", raw, nil)
 	if e != nil {
 		out.Reason = safe(e)
 		return

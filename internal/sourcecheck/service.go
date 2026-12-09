@@ -75,9 +75,10 @@ type RunOptions struct {
 // Internal selection accepts catalog identities or a hash in the trusted archive.
 // It never accepts a caller-provided filesystem path to read.
 type ScriptSelection struct {
-	Path     string `json:"path"`
-	SHA256   string `json:"sha256"`
-	Archived bool   `json:"archived"`
+	Path        string `json:"path"`
+	SHA256      string `json:"sha256"`
+	Archived    bool   `json:"archived"`
+	MinPositive int    `json:"minPositive,omitempty"` // Zero checks every sample.
 }
 
 func (s *Service) Prepare(ctx context.Context, o RunOptions) (*PreparedRun, error) {
@@ -229,8 +230,57 @@ func (p *PreparedRun) Run(ctx context.Context) (Report, error) {
 	duplicates := newDuplicateResources(report.Samples)
 	batchRunner, canBatch := s.Runner.(BatchRunner)
 	batchIndex := 0
-	for _, script := range scripts {
+	hostFailures := map[string]int{}
+	const breakerCooldown = 30 * time.Second
+	blockedHosts := map[string]time.Time{}
+	recordHosts := func(res Result) {
+		for _, ev := range res.HTTP {
+			host := strings.ToLower(strings.TrimSpace(str(ev["host"])))
+			if host == "" {
+				continue
+			}
+			if num(ev["status"]) > 0 {
+				hostFailures[host] = 0
+				delete(blockedHosts, host)
+				continue
+			}
+			errMsg := strings.ToLower(str(ev["error"]))
+			if strings.Contains(errMsg, "probe_") || strings.Contains(errMsg, "canceled") {
+				continue
+			}
+			if strings.Contains(errMsg, "timeout") || strings.Contains(errMsg, "connection refused") || strings.Contains(errMsg, "no such host") {
+				hostFailures[host]++
+				if hostFailures[host] >= 4 {
+					blockedHosts[host] = s.now().Add(breakerCooldown)
+				}
+			}
+		}
+	}
+	activeBlocked := func() []string {
+		if len(blockedHosts) == 0 {
+			return nil
+		}
+		out := make([]string, 0, len(blockedHosts))
+		now := s.now()
+		for h, until := range blockedHosts {
+			if !now.Before(until) {
+				delete(blockedHosts, h)
+				delete(hostFailures, h)
+				continue
+			}
+			out = append(out, h)
+		}
+		sort.Strings(out)
+		return out
+	}
+	for i, script := range scripts {
 		if canBatch && len(enabled) > 1 {
+			minPositive := 0
+			if len(o.Selections) > 0 {
+				minPositive = o.Selections[i].MinPositive
+			}
+			passed := 0
+			lastIsolation := ""
 			for offset := 0; offset < len(enabled); offset += MaxBatchSamples {
 				if ctx.Err() != nil {
 					markCancellation(&report, ctx)
@@ -238,13 +288,41 @@ func (p *PreparedRun) Run(ctx context.Context) (Report, error) {
 				}
 				end := min(offset+MaxBatchSamples, len(enabled))
 				chunk := enabled[offset:end]
+				remainingTotal := len(enabled) - offset
+				need := 0
+				if minPositive > 0 {
+					need = max(0, minPositive-passed-(len(enabled)-end))
+					if passed+remainingTotal < minPositive {
+						for _, sample := range chunk {
+							index++
+							r := Result{Format: ProtocolVersion, JobID: fmt.Sprintf("%s-%d", report.RunID, index), ScriptPath: script.File.Path, ScriptSHA256: script.File.SHA256, SampleID: sample.ID, Platform: sample.Platform, Quality: "128k", ProbeVersion: ProbeVersion, CheckedAt: s.now(), Initialization: "not_run", Resolution: "not_run", Resource: ResourceResult{Status: "not_run", Assessment: "unknown"}, FailureOrigin: "source", Reason: "fail_fast_skipped: threshold unreachable", Isolation: lastIsolation}
+							finalizeResult(&r)
+							report.Results = append(report.Results, r)
+							report.Completed++
+							if o.Progress != nil {
+								o.Progress(report.Results[len(report.Results)-1], report.Completed, report.Planned)
+							}
+						}
+						if e = s.save(report); e != nil {
+							return report, e
+						}
+						continue
+					}
+				}
 				batchIndex++
-				b := BatchJob{Format: ProtocolVersion, ID: fmt.Sprintf("%s-b%d", report.RunID, batchIndex), ScriptPath: script.File.Path, ScriptSHA256: script.File.SHA256, Script: script.Content, Samples: chunk, Quality: "128k"}
+				b := BatchJob{Format: ProtocolVersion, ID: fmt.Sprintf("%s-b%d", report.RunID, batchIndex), ScriptPath: script.File.Path, ScriptSHA256: script.File.SHA256, Script: script.Content, Samples: chunk, Quality: "128k", MinPositive: need, BlockedHosts: activeBlocked()}
 				observedAt := s.now()
 				results := batchRunner.RunBatch(ctx, b)
 				for _, result := range results {
 					if result.CheckedAt.IsZero() {
 						result.CheckedAt = observedAt
+					}
+					if result.Isolation != "" {
+						lastIsolation = result.Isolation
+					}
+					recordHosts(result)
+					if ClassifyResult(result) == OutcomeRecognized {
+						passed++
 					}
 					report.Results = append(report.Results, result)
 					duplicates.add(report.Results, len(report.Results)-1)
@@ -277,6 +355,7 @@ func (p *PreparedRun) Run(ctx context.Context) (Report, error) {
 			// Host observation time includes process startup; finishing a long
 			// report must never renew the freshness of its early jobs.
 			result.CheckedAt = observedAt
+			recordHosts(result)
 			report.Results = append(report.Results, result)
 			duplicates.add(report.Results, len(report.Results)-1)
 			report.Completed++

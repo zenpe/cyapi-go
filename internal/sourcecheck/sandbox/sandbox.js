@@ -578,6 +578,11 @@
   // ==================== Flutter 调用的接口 ====================
 
   // 重置状态
+  window.__lx_clearSampleCallbacks__ = function() {
+    timers.clear();
+    pendingHttpRequests.clear();
+  };
+
   window.__lx_reset__ = function() {
     isInited = false;
     requestHandler = null;

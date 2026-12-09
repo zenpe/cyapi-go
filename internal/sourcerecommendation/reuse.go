@@ -36,7 +36,7 @@ func (a *Automatic) reuseTime(report sourcecheck.Report, target Target, platform
 		if x.Platform != platform || x.ScriptPath != target.Path || x.ScriptSHA256 != target.SHA256 {
 			continue
 		}
-		if x.CheckedAt.IsZero() || x.CheckedAt.Before(report.StartedAt) || x.CheckedAt.After(*report.FinishedAt) || x.CheckedAt.After(now) {
+		if x.Initialization == "not_run" || x.CheckedAt.IsZero() || x.CheckedAt.Before(report.StartedAt) || x.CheckedAt.After(*report.FinishedAt) || x.CheckedAt.After(now) {
 			return time.Time{}, false
 		}
 		if earliest.IsZero() || x.CheckedAt.Before(earliest) {

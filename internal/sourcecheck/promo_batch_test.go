@@ -2,6 +2,8 @@ package sourcecheck
 
 import (
 	"bytes"
+	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -140,5 +142,34 @@ func TestBatchJobValidation(t *testing.T) {
 	b.Samples = make([]Sample, MaxBatchSamples+1)
 	if err := b.validate(); err == nil {
 		t.Fatal("expected error for oversized batch")
+	}
+}
+
+func TestBlockedHostsTransport(t *testing.T) {
+	client := newHTTPClientForHosts([]string{"dead.example.com"})
+	req, err := http.NewRequest("GET", "https://dead.example.com/test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.Do(req)
+	if err == nil || !strings.Contains(err.Error(), "probe_breaker") {
+		t.Fatalf("expected probe_breaker error, got %v", err)
+	}
+}
+
+func TestFailFastSkippedNotProbeLimited(t *testing.T) {
+	r := Result{
+		Initialization: "not_run",
+		Resolution:     "not_run",
+		Resource:       ResourceResult{Status: "not_run", Assessment: "unknown"},
+		FailureOrigin:  "source",
+		Reason:         "fail_fast_skipped: threshold unreachable",
+	}
+	finalizeResult(&r)
+	if ProbeLimited(r) {
+		t.Fatal("fail_fast_skipped must not be marked ProbeLimited")
+	}
+	if got := ClassifyResult(r); got != OutcomeFailed {
+		t.Fatalf("expected OutcomeFailed, got %s", got)
 	}
 }

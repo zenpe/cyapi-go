@@ -495,3 +495,42 @@ func TestProbeLimitsDoNotTriggerReplacement(t *testing.T) {
 		t.Fatal("probe restriction treated as source failure")
 	}
 }
+
+type replacementBatchRunner struct{ *availabilityRunner }
+
+func (r replacementBatchRunner) RunBatch(ctx context.Context, b sourcecheck.BatchJob) []sourcecheck.Result {
+	results := make([]sourcecheck.Result, len(b.Samples))
+	for i, sample := range b.Samples {
+		j := sourcecheck.Job{Format: b.Format, ID: sample.ID, ScriptPath: b.ScriptPath, ScriptSHA256: b.ScriptSHA256, Sample: sample, Quality: b.Quality}
+		res := r.Run(ctx, j)
+		if b.ScriptPath == "test.js" && i == len(b.Samples)-1 && b.MinPositive == 0 {
+			res.ProbeIssues = []string{"probe_limit"}
+		}
+		results[i] = res
+	}
+	return results
+}
+
+func TestReplacementKeepsIncumbentWhenLastSampleIsLimited(t *testing.T) {
+	a, now, runner := availabilityFixture(t)
+	bootstrapAvailability(t, a)
+	*now = now.Add(3 * time.Hour)
+	dueQQ(t, a, *now)
+	runner.set("qq", "test.js", "failed")
+	runAvailabilityBatch(t, a)
+	*now = now.Add(time.Minute)
+	runAvailabilityBatch(t, a)
+	a.Store.Checks.Runner = replacementBatchRunner{runner}
+	runAvailabilityBatch(t, a)
+	_, plan, err := a.Store.AutomaticCurrent(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := a.runtime()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Targets["qq"].Path != "test.js" || state.Platforms["qq"].DecisionReason != "probe_limited" {
+		t.Fatal(plan.Targets["qq"], state.Platforms["qq"])
+	}
+}

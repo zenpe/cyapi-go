@@ -78,12 +78,19 @@ func addressCategory(ip netip.Addr) string {
 	}
 }
 
+type skipBreakerKey struct{}
+
+func withoutDomainBreaker(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skipBreakerKey{}, true)
+}
+
 type budgetTransport struct {
-	base     http.RoundTripper
-	requests atomic.Int32
-	bytes    atomic.Int64
-	decoded  atomic.Int64
-	slots    chan struct{}
+	base         http.RoundTripper
+	requests     atomic.Int32
+	bytes        atomic.Int64
+	decoded      atomic.Int64
+	slots        chan struct{}
+	blockedHosts map[string]bool
 }
 
 func accountDecoded(client *http.Client, n int) error {
@@ -96,6 +103,9 @@ func accountDecoded(client *http.Client, n int) error {
 func (t *budgetTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r.URL.Scheme != "http" && r.URL.Scheme != "https" || r.URL.Hostname() == "" || r.URL.User != nil {
 		return nil, errors.New("probe_policy: invalid HTTP destination")
+	}
+	if len(t.blockedHosts) > 0 && r.Context().Value(skipBreakerKey{}) == nil && t.blockedHosts[strings.ToLower(r.URL.Hostname())] {
+		return nil, errors.New("probe_breaker: upstream host temporarily unreachable")
 	}
 	if t.requests.Add(1) > 64 {
 		return nil, fmt.Errorf("%w: request count", ErrLimit)
@@ -142,6 +152,10 @@ func (t *budgetTransport) CloseIdleConnections() {
 	}
 }
 func newHTTPClient() *http.Client {
+	return newHTTPClientForHosts(nil)
+}
+
+func newHTTPClientForHosts(blocked []string) *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = nil
 	tr.DialContext = publicDial
@@ -149,7 +163,16 @@ func newHTTPClient() *http.Client {
 	tr.ResponseHeaderTimeout = 8 * time.Second
 	tr.DisableCompression = true
 	tr.MaxConnsPerHost = 4
-	return &http.Client{Transport: &budgetTransport{base: tr, slots: make(chan struct{}, 4)}, CheckRedirect: func(r *http.Request, via []*http.Request) error {
+	var blockedMap map[string]bool
+	if len(blocked) > 0 {
+		blockedMap = make(map[string]bool, len(blocked))
+		for _, h := range blocked {
+			if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+				blockedMap[h] = true
+			}
+		}
+	}
+	return &http.Client{Transport: &budgetTransport{base: tr, slots: make(chan struct{}, 4), blockedHosts: blockedMap}, CheckRedirect: func(r *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
 			return errors.New("probe_policy: redirect limit")
 		}

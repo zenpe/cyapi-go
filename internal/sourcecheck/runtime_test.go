@@ -46,6 +46,8 @@ func TestAsyncHTTPAndBrowserFetch(t *testing.T) {
 		if s.ready == nil {
 			t.Fatal("not initialized")
 		}
+		s.requestKey = "test"
+		s.requestKey = "test"
 		if e := s.eval("request", `__lx_sendRequest__({requestKey:'test',source:'tx',action:'musicUrl',info:{musicInfo:{},type:'128k'}})`); e != nil {
 			t.Fatal(e)
 		}
@@ -69,9 +71,9 @@ func TestUtilityContract(t *testing.T) {
 	public, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
 	key := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: public}))
 	s.vm.Set("testPublicKey", key)
-	digest := md5.Sum([]byte("音源测试"))
+	digest := md5.Sum([]byte("闊虫簮娴嬭瘯"))
 	s.vm.Set("expectedMD5", hex.EncodeToString(digest[:]))
-	code := `(async function(){const u=lx.utils,b=u.buffer,c=u.crypto;if(c.md5('音源测试')!==expectedMD5)throw Error('md5');const bytes=b.from('音源测试');const compressed=await u.zlib.deflate(bytes);const restored=await u.zlib.inflate(compressed);if(b.bufToString(restored)!=='音源测试')throw Error('zlib');if(b.bufToString(new Uint8Array([0,255,16]),'hex')!=='00ff10')throw Error('bytes');const encrypted=c.aesEncrypt(b.from('6bc1bee22e409f96e93d7e117393172a','hex'),'aes-128-cbc',b.from('2b7e151628aed2a6abf7158809cf4f3c','hex'),b.from('000102030405060708090a0b0c0d0e0f','hex'));if(b.bufToString(encrypted,'hex').slice(0,32)!=='7649abac8119b246cee98e9b12e9197d')throw Error('aes-vector:'+b.bufToString(encrypted,'hex'));if(c.rsaEncrypt(new Uint8Array([1]),testPublicKey).length!==128)throw Error('rsa');if(c.randomBytes(16).length!==16)throw Error('random');globalThis.utilityDone=true;})().catch(e=>globalThis.utilityError=String(e));`
+	code := `(async function(){const u=lx.utils,b=u.buffer,c=u.crypto;if(c.md5('闊虫簮娴嬭瘯')!==expectedMD5)throw Error('md5');const bytes=b.from('闊虫簮娴嬭瘯');const compressed=await u.zlib.deflate(bytes);const restored=await u.zlib.inflate(compressed);if(b.bufToString(restored)!=='闊虫簮娴嬭瘯')throw Error('zlib');if(b.bufToString(new Uint8Array([0,255,16]),'hex')!=='00ff10')throw Error('bytes');const encrypted=c.aesEncrypt(b.from('6bc1bee22e409f96e93d7e117393172a','hex'),'aes-128-cbc',b.from('2b7e151628aed2a6abf7158809cf4f3c','hex'),b.from('000102030405060708090a0b0c0d0e0f','hex'));if(b.bufToString(encrypted,'hex').slice(0,32)!=='7649abac8119b246cee98e9b12e9197d')throw Error('aes-vector:'+b.bufToString(encrypted,'hex'));if(c.rsaEncrypt(new Uint8Array([1]),testPublicKey).length!==128)throw Error('rsa');if(c.randomBytes(16).length!==16)throw Error('random');globalThis.utilityDone=true;})().catch(e=>globalThis.utilityError=String(e));`
 	if e = s.eval("utilities", code); e != nil {
 		t.Fatal(e)
 	}

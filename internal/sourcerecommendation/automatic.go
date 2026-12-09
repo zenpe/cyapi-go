@@ -21,20 +21,20 @@ type AutomaticOptions struct {
 	Policy        Policy
 }
 type PlatformStatus struct {
-	TargetSHA256   string        `json:"targetSha256"`
-	TargetPath     string        `json:"targetPath,omitempty"`
-	Mode           string        `json:"mode,omitempty"`
-	Health         string        `json:"health"`
-	Stale          bool          `json:"stale"`
-	DecisionReason string        `json:"decisionReason"`
-	Evidence       *Evidence     `json:"evidence,omitempty"`
+	TargetSHA256       string        `json:"targetSha256"`
+	TargetPath         string        `json:"targetPath,omitempty"`
+	Mode               string        `json:"mode,omitempty"`
+	Health             string        `json:"health"`
+	Stale              bool          `json:"stale"`
+	DecisionReason     string        `json:"decisionReason"`
+	Evidence           *Evidence     `json:"evidence,omitempty"`
 	Baseline           *Evidence     `json:"baseline,omitempty"`
 	Candidate          *Target       `json:"candidate,omitempty"`
 	CandidateEvidence  *Evidence     `json:"candidateEvidence,omitempty"`
 	CandidateLookahead int           `json:"candidateLookahead,omitempty"`
 	Confirmation       *Confirmation `json:"confirmation,omitempty"`
-	NextCheck      time.Time     `json:"nextCheck"`
-	FailedChecks   int           `json:"failedChecks,omitempty"`
+	NextCheck          time.Time     `json:"nextCheck"`
+	FailedChecks       int           `json:"failedChecks,omitempty"`
 }
 type scanItem struct {
 	Platform string `json:"platform"`
@@ -762,7 +762,7 @@ func (a *Automatic) Tick(ctx context.Context) error {
 	}
 	for _, t := range candidates {
 		if t != plan.Targets[platform] {
-			selections = append(selections, sourcecheck.ScriptSelection{Path: t.Path, SHA256: t.SHA256})
+			selections = append(selections, sourcecheck.ScriptSelection{Path: t.Path, SHA256: t.SHA256, MinPositive: a.Options.Policy.MinPositive})
 		}
 	}
 	if len(selections) == 0 {
