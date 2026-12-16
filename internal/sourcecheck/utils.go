@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/md5"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -150,6 +151,18 @@ func utility(a map[string]any) (result map[string]any) {
 		w.Write(decode("data"))
 		w.Close()
 		out = b.Bytes()
+	case "md5":
+		var data []byte
+		if text, ok := a["text"].(string); ok {
+			if len(text) > maxBytes {
+				panic("bytes")
+			}
+			data = []byte(strings.ToValidUTF8(text, "\ufffd"))
+		} else {
+			data = decode("data")
+		}
+		sum := md5.Sum(data)
+		out = sum[:]
 	default:
 		panic("operation")
 	}

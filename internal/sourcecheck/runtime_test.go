@@ -117,3 +117,27 @@ func TestTimeoutInterruptAndAbort(t *testing.T) {
 		t.Fatal(result)
 	}
 }
+
+func TestMD5NativeBridgeAndBudget(t *testing.T) {
+	s := testSession(t)
+	s.cpu = 500 * time.Millisecond
+	large := strings.Repeat("a", 512*1024)
+	largeSum := md5.Sum([]byte(large))
+	emptySum := md5.Sum(nil)
+	s.vm.Set("largeInput", large)
+	s.vm.Set("expectedLargeMD5", hex.EncodeToString(largeSum[:]))
+	s.vm.Set("expectedEmptyMD5", hex.EncodeToString(emptySum[:]))
+	code := `
+		const c = lx.utils.crypto, b = lx.utils.buffer;
+		if (c.md5('') !== expectedEmptyMD5) throw Error('empty md5');
+		if (c.md5(new Uint8Array([0x61, 0x62, 0x63])) !== '900150983cd24fb0d6963f7d28e17f72') throw Error('bytes md5');
+		if (c.md5(b.from('abc')) !== '900150983cd24fb0d6963f7d28e17f72') throw Error('buffer md5');
+		if (c.md5(largeInput) !== expectedLargeMD5) throw Error('large md5');
+		for (let i = 0; i < 2000; i++) {
+			if (c.md5('sample-' + i).length !== 32) throw Error('loop md5');
+		}
+	`
+	if e := s.eval("md5-budget", code); e != nil {
+		t.Fatal(e)
+	}
+}
