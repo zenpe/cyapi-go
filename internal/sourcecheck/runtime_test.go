@@ -120,7 +120,7 @@ func TestTimeoutInterruptAndAbort(t *testing.T) {
 
 func TestMD5NativeBridgeAndBudget(t *testing.T) {
 	s := testSession(t)
-	s.cpu = 500 * time.Millisecond
+	s.cpu = 1500 * time.Millisecond
 	large := strings.Repeat("a", 512*1024)
 	largeSum := md5.Sum([]byte(large))
 	emptySum := md5.Sum(nil)

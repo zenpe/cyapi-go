@@ -195,11 +195,14 @@
     }
     return normalized;
   }
-  function nativeUtility(args) {
+  function rawUtility(args) {
     let result = _global.__lx_utils__(args);
     if (typeof result === 'string') result = JSON.parse(result);
     if (!result || result.error) throw new Error(result && result.error || 'Utility bridge unavailable');
-    return LXBuffer.from(result.value, 'base64');
+    return result;
+  }
+  function nativeUtility(args) {
+    return LXBuffer.from(rawUtility(args).value, 'base64');
   }
   _global.crypto.getRandomValues = function(arr) {
     if (!ArrayBuffer.isView(arr) || arr instanceof DataView ||
@@ -402,7 +405,7 @@
         const args = typeof str === 'string'
           ? {operation: 'md5', text: str}
           : {operation: 'md5', data: toBase64(str)};
-        return nativeUtility(args).toString('hex');
+        return rawUtility(args).value;
       },
     },
     buffer: {

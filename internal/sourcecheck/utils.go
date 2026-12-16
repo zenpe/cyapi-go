@@ -10,6 +10,7 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -162,7 +163,7 @@ func utility(a map[string]any) (result map[string]any) {
 			data = decode("data")
 		}
 		sum := md5.Sum(data)
-		out = sum[:]
+		return map[string]any{"value": hex.EncodeToString(sum[:])}
 	default:
 		panic("operation")
 	}
