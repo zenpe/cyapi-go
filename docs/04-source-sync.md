@@ -44,6 +44,8 @@ sources:
 sources/
   sync.lock
   current.json
+  custom/
+    *.js
   staging/
     attempt-<random>/
       download.zip
@@ -54,6 +56,8 @@ sources/
       .read.lock
       files/...
 ```
+
+`custom/` 目录用于保存通过管理界面（`/admin/source-management`）上传或在线维护的本地自定义 `.js` 脚本（单文件上限 2 MiB，最多 64 个 / 合计 16 MiB）。同步与自定义编辑共用 `sync.lock`，每次生成新 `generation` 时都会自动将 `custom/*.js` 合入 `files/自定义/*.js` 并过滤上游 ZIP 中同名的 `自定义/` 保留目录，因此自定义脚本不会被 GitHub 同步清理或覆盖，同时也会随 `cyapi backup` 备份至 `sources/custom/`。
 
 全程持有 OS 文件锁；进程退出/崩溃由内核释放锁。先回收上次崩溃留下的 staging/attempt-*；不识别的文件、目录链接或清理失败会停止本轮同步，不开始新下载。正常失败/取消清理本次 attempt。staging/versions/current.json 必须位于同一文件系统。
 

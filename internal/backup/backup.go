@@ -32,6 +32,7 @@ type Manifest struct {
 	RecoveryFiles                      map[string]string `json:",omitempty"`
 	SourceCheckFiles                   map[string]string `json:",omitempty"`
 	RecommendationFiles                map[string]string `json:",omitempty"`
+	CustomSourceFiles                  map[string]string `json:",omitempty"`
 	ConfigIncluded                     bool
 }
 type Options struct {
@@ -111,6 +112,8 @@ func Run(ctx context.Context, db *persistence.Database, o Options) (Manifest, er
 			if err = os.MkdirAll(filepath.Join(dest, "files"), 0700); err != nil {
 				return Manifest{}, err
 			}
+			customDest := filepath.Join(stage, "sources", "custom")
+			customHashes := map[string]string{}
 			for _, entry := range snapshot.Manifest.Files {
 				if err = ctx.Err(); err != nil {
 					return Manifest{}, err
@@ -129,6 +132,26 @@ func Run(ctx context.Context, db *persistence.Database, o Options) (Manifest, er
 				if err != nil {
 					return Manifest{}, err
 				}
+				// Derive custom/ recovery files from the same read-locked snapshot so
+				// versions/<generation> and custom/ are point-in-time consistent.
+				if customName, ok := sources.CustomName(entry.Path); ok {
+					if err = os.MkdirAll(customDest, 0700); err != nil {
+						return Manifest{}, err
+					}
+					customSrc, err := snapshot.Open(entry)
+					if err != nil {
+						return Manifest{}, err
+					}
+					err = copySource(ctx, customSrc, filepath.Join(customDest, customName), entry.Size, entry.SHA256)
+					customSrc.Close()
+					if err != nil {
+						return Manifest{}, err
+					}
+					customHashes[customName] = entry.SHA256
+				}
+			}
+			if len(customHashes) > 0 {
+				manifest.CustomSourceFiles = customHashes
 			}
 			if err = writeJSON(filepath.Join(dest, "manifest.json"), snapshot.Manifest); err != nil {
 				return Manifest{}, err
@@ -141,7 +164,15 @@ func Run(ctx context.Context, db *persistence.Database, o Options) (Manifest, er
 			}
 			manifest.SourcesGeneration = snapshot.Manifest.Generation
 			manifest.SourceFiles = len(snapshot.Manifest.Files)
-		} else if !errors.Is(statErr, os.ErrNotExist) {
+		} else if errors.Is(statErr, os.ErrNotExist) {
+			customHashes, err := o.Manager.BackupCustom(ctx, filepath.Join(stage, "sources"))
+			if err != nil {
+				return Manifest{}, errors.New("custom sources unavailable; backup not published")
+			}
+			if len(customHashes) > 0 {
+				manifest.CustomSourceFiles = customHashes
+			}
+		} else {
 			return Manifest{}, errors.New("source directory cannot be inspected")
 		}
 	}

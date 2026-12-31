@@ -152,7 +152,11 @@ func NewHandler(c config.Server, db Readiness, log *slog.Logger, register ...fun
 			return
 		}
 		r = r.WithContext(context.WithValue(r.Context(), clientIPKey{}, clientIP(r, prefixes)))
-		r.Body = http.MaxBytesReader(rec, r.Body, 1<<20)
+		bodyLimit := int64(1 << 20)
+		if r.Method == http.MethodPost && r.URL.Path == "/admin/custom-sources" {
+			bodyLimit = 4 << 20
+		}
+		r.Body = http.MaxBytesReader(rec, r.Body, bodyLimit)
 		mux.ServeHTTP(rec, r)
 	})
 }

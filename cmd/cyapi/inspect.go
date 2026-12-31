@@ -192,6 +192,14 @@ func inspectCommand(args []string, doctor bool) error {
 			} else {
 				report("PASS", fmt.Sprintf("Sources: %s (%d files)", manifest.Tag, len(manifest.Files)))
 			}
+			customCtx, customCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			customCount, customBytes, customErr := manager.InspectCustom(customCtx)
+			customCancel()
+			if customErr != nil {
+				report("FAIL", "Custom sources invalid: "+customErr.Error())
+			} else if customCount > 0 {
+				report("PASS", fmt.Sprintf("Custom sources: %d files (%d bytes)", customCount, customBytes))
+			}
 		}
 		if !c.Maintenance.Enabled {
 			report("WARN", "Internal scheduled maintenance is disabled")

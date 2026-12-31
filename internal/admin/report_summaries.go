@@ -15,6 +15,7 @@ import (
 type sampleObservation struct {
 	ScriptPath, ScriptSHA256, Platform, SampleID, Category string
 	CheckedAt                                              time.Time
+	ElapsedMS                                              int64
 	Limited, Duplicate, Encrypted                          bool
 }
 
@@ -72,7 +73,7 @@ func (c *reportCache) summaries(ctx context.Context, svc *sourcecheck.Service) (
 			}
 			summary = &reportSummary{RunSummary: sourcecheck.RunSummary{RunID: r.RunID, State: r.State, StartedAt: r.StartedAt, Completed: r.Completed, Planned: r.Planned, Error: r.Error}, file: info, SampleSetVersion: r.SampleSetVersion, ProbeVersion: r.ProbeVersion}
 			for _, x := range r.Results {
-				summary.Results = append(summary.Results, sampleObservation{ScriptPath: x.ScriptPath, ScriptSHA256: x.ScriptSHA256, Platform: x.Platform, SampleID: x.SampleID, Category: sourcecheck.ClassifyResult(x), CheckedAt: x.CheckedAt, Limited: sourcecheck.ProbeLimited(x), Duplicate: len(x.Resource.DuplicateSampleIDs) > 0, Encrypted: x.Resource.ReasonCode == "suspected_encrypted_resource"})
+				summary.Results = append(summary.Results, sampleObservation{ScriptPath: x.ScriptPath, ScriptSHA256: x.ScriptSHA256, Platform: x.Platform, SampleID: x.SampleID, Category: sourcecheck.ClassifyResult(x), CheckedAt: x.CheckedAt, ElapsedMS: x.ElapsedMS, Limited: sourcecheck.ProbeLimited(x), Duplicate: len(x.Resource.DuplicateSampleIDs) > 0, Encrypted: x.Resource.ReasonCode == "suspected_encrypted_resource"})
 			}
 		}
 		next[id] = summary

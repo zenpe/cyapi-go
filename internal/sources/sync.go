@@ -213,6 +213,16 @@ func (m *Manager) inspect(archive *zip.Reader) ([]member, error) {
 			members[i].name = strings.TrimPrefix(members[i].name, common+"/")
 		}
 	}
+	// Reserve 自定义/* and 推荐/recommended.js so upstream archives can never
+	// overwrite or masquerade as local custom scripts or published recommendations.
+	filtered := members[:0]
+	for _, v := range members {
+		if v.name == RecommendedPath || v.name == CustomFolder || IsCustomPath(v.name) {
+			continue
+		}
+		filtered = append(filtered, v)
+	}
+	members = filtered
 	seen := map[string]bool{}
 	files := map[string]bool{}
 	scripts := 0
@@ -346,6 +356,11 @@ func (m *Manager) Sync(ctx context.Context, force, dry bool) (Report, error) {
 	if e = root.Remove(attempt + "/download.zip"); e != nil {
 		return Report{}, e
 	}
+	customEntries, e := m.stageCustomFiles(ctx, root, attempt, dirs)
+	if e != nil {
+		return Report{}, e
+	}
+	manifest.Files = append(manifest.Files, customEntries...)
 	sort.Slice(manifest.Files, func(i, j int) bool { return manifest.Files[i].Path < manifest.Files[j].Path })
 	old, oldErr := m.Current()
 	if oldErr == nil {

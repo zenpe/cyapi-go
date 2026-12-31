@@ -47,7 +47,7 @@ function fixture(initialRelease, reportResponse, automaticResponse) {
   // Expose closure entry points only in this VM; production exports stay unchanged.
   const script = fs.readFileSync(path.join(__dirname, 'web/app.js'), 'utf8').replace(
     /\}\)\(\);\s*$/,
-    'globalThis.review = {openPublish,loadRecommendations,healthCell,showReport,loadAutomatic,automaticAction};})();',
+    'globalThis.review = {openPublish,loadRecommendations,healthCell,showReport,loadAutomatic,automaticAction,setReportFilter,openCreateCustom,inspectScript,openManage};})();',
   );
   vm.runInContext(script, context);
   return {
@@ -220,3 +220,126 @@ test('platform detail follows each sample to its exact run', async () => {
   assert.match(cards[0].textContent,/a1/);
   assert.match(cards[1].textContent,/b2/);
 });
+
+test('multi-script batch report groups by script and filters outcomes without flooding DOM', async () => {
+  const response = { currentProbeVersion: 'goja-probe-v5', report: {
+    probeVersion: 'goja-probe-v5', completed: 3, planned: 3, state: 'completed',
+    samples: [{ id: 's1', title: 'Track 1' }, { id: 's2', title: 'Track 2' }],
+    results: [
+      { sampleId: 's1', scriptPath: '自定义/my.js', platform: 'qq', initialization: 'ok', resolution: 'ok', outcome: 'recognized_audio', resource: { status: 'recognized_audio' } },
+      { sampleId: 's2', scriptPath: '自定义/my.js', platform: 'qq', initialization: 'ok', resolution: 'failed', outcome: 'failed', resource: { status: 'not_run' }, reason: 'timeout' },
+      { sampleId: 's1', scriptPath: '优质/other.js', platform: 'qq', initialization: 'ok', resolution: 'failed', outcome: 'failed', resource: { status: 'not_run' }, reason: '403' },
+    ],
+  } };
+  const f = fixture('', response);
+  await f.api.showReport('batch-1');
+  const groups = f.element('report-results').children.filter(item => item.className === 'script-group');
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].open, false);
+  assert.match(groups[0].textContent, /自定义\/my\.js.*1 通过.*1 失败/);
+  assert.match(groups[1].textContent, /优质\/other\.js.*1 失败/);
+
+  f.api.setReportFilter('ok');
+  const okGroups = f.element('report-results').children.filter(item => item.className === 'script-group');
+  assert.equal(okGroups.length, 1);
+  assert.equal(okGroups[0].open, true);
+  assert.match(okGroups[0].textContent, /自定义\/my\.js/);
+});
+
+test('custom source editor handles CAS overwrite confirmation and isolates secondary pinned sync failure', async () => {
+  const existingHash = '1'.repeat(64);
+  const newHash = '2'.repeat(64);
+  const customCalls = [];
+  let selectShouldFail = true;
+  const autoData = {
+    enabled: true,
+    paused: false,
+    state: { currentPlanId: 'p1', previousPlanId: '', controlRevision: 3 },
+    runtime: { queue: [] },
+    platforms: {
+      qq: { mode: 'pinned', targetSha256: existingHash, targetPath: '自定义/my.js', health: 'available' },
+      netease: { mode: 'auto', targetSha256: '', health: 'unavailable' },
+    },
+  };
+  const f = fixture('release-A', null, autoData);
+  const origFetch = f.api;
+  void origFetch;
+
+  // Intercept custom source & automatic select endpoints via a dedicated VM test
+  const elements = new Map();
+  const makeEl = () => ({
+    value: '', checked: true, hidden: false, open: false, disabled: false, listeners: {}, children: [],
+    classList: { toggle() {} },
+    set textContent(v) { this.text = String(v); this.children = []; },
+    get textContent() { return (this.text || '') + this.children.map(c => c.textContent).join(''); },
+    addEventListener(t, h) { this.listeners[t] = h; },
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+    querySelector() { return { disabled: false, textContent: '' }; },
+    append(...c) { this.children.push(...c); },
+    replaceChildren(...c) { this.text = ''; this.children = c; },
+  });
+  const el = id => { if (!elements.has(id)) elements.set(id, makeEl()); return elements.get(id); };
+  const ctx = {
+    document: { getElementById: el, createElement: makeEl, addEventListener() {}, hidden: false },
+    location: { pathname: '/admin/source-management' },
+    TextEncoder, setTimeout() { return 1; }, clearTimeout() {}, AbortController,
+    fetch: async (url, options = {}) => {
+      if (url.endsWith('/admin/custom-sources') && options.method === 'POST') {
+        const body = JSON.parse(options.body);
+        customCalls.push(body);
+        if (!body.expectedSha256) {
+          return { ok: false, status: 409, json: async () => ({ message: 'conflict', exists: true, currentSha256: existingHash }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ created: false, reused: false, generation: 'g-2', script: { name: body.name, path: '自定义/' + body.name, sha256: newHash } }) };
+      }
+      if (url.includes('/automatic/select') && options.method === 'POST') {
+        if (selectShouldFail) {
+          return { ok: false, status: 409, json: async () => ({ message: 'revision changed' }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ state: autoData.state }) };
+      }
+      if (url.includes('/source-recommendations/automatic')) return { ok: true, json: async () => autoData };
+      if (url.includes('/source-checks/overview')) return { ok: true, json: async () => ({ sources: [], runs: [], catalog: { available: true } }) };
+      if (url.includes('/source-checks/samples')) return { ok: true, json: async () => ({ samples: [], version: 'v1' }) };
+      return { ok: true, json: async () => ({ current: {}, history: [], enabled: true }) };
+    },
+  };
+  vm.createContext(ctx);
+  const src = fs.readFileSync(path.join(__dirname, 'web/app.js'), 'utf8').replace(
+    /\}\)\(\);\s*$/,
+    'globalThis.review = {loadAutomatic,openCreateCustom,renderTask};})();',
+  );
+  vm.runInContext(src, ctx);
+  await ctx.review.loadAutomatic();
+  ctx.review.openCreateCustom('my', '// new content');
+
+  // 1st submit: empty expectedSha256 hits 409 exists=true -> keeps dialog open & prompts confirmation
+  await el('editor-form').listeners.submit({ preventDefault() {} });
+  assert.equal(customCalls.length, 1);
+  assert.equal(customCalls[0].name, 'my.js');
+  assert.equal(customCalls[0].expectedSha256, '');
+  assert.equal(el('editor-dialog').open, true);
+  assert.equal(el('save-custom').textContent, '确认覆盖保存');
+
+  // 2nd submit: sends expectedSha256 = existingHash; even if secondary pinned select fails,
+  // dialog closes cleanly and warning toast is shown rather than leaving stale CAS state.
+  await el('editor-form').listeners.submit({ preventDefault() {} });
+  assert.equal(customCalls.length, 2);
+  assert.equal(customCalls[1].expectedSha256, existingHash);
+  assert.equal(el('editor-dialog').open, false);
+  assert.match(el('notice').textContent, /已保存.*同步平台人工指定推荐未完成/);
+
+  // Finished automatic run awaiting next 10s Tick must not linger as a running task banner.
+  autoData.progress = { runId: 'r-done', completed: 3, planned: 3, state: 'completed' };
+  await ctx.review.loadAutomatic();
+  ctx.review.renderTask();
+  assert.equal(el('task-panel').hidden, true);
+
+  autoData.progress = { runId: 'r-live', completed: 1, planned: 3, state: 'running' };
+  await ctx.review.loadAutomatic();
+  ctx.review.renderTask();
+  assert.equal(el('task-panel').hidden, false);
+  assert.match(el('task-title').textContent, /自动巡检运行中/);
+});
+

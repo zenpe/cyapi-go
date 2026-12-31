@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -68,6 +69,9 @@ func (h *Handler) Register(mux *http.ServeMux) {
 		"POST /admin/source-checks/runs":             h.start,
 		"GET /admin/source-checks/runs/{id}":         h.report,
 		"POST /admin/source-checks/runs/{id}/cancel": h.cancel,
+		"GET /admin/source-content":                  h.sourceContent,
+		"POST /admin/custom-sources":                 h.upsertCustomSource,
+		"DELETE /admin/custom-sources/{name}":        h.deleteCustomSource,
 	}
 	if h.recommendations != nil {
 		routes["GET /admin/source-recommendations"] = h.recommendationHistory
@@ -374,16 +378,41 @@ type evidenceRef struct {
 type platformHealth struct {
 	Evidence                                                                                             []evidenceRef
 	Recognized, Short, Failed, Unverified, Unsupported, Canceled, Limited, Duplicate, SuspectedEncrypted int
+	AvgElapsedMS                                                                                         int64 `json:"avgElapsedMs,omitempty"`
 	CheckedAt                                                                                            time.Time
 	RunID                                                                                                string
 	Stale                                                                                                bool
+	elapsedSum                                                                                           int64
+	elapsedCount                                                                                         int64
 }
 type sourceRow struct {
 	Generation string                     `json:"generation"`
 	Path       string                     `json:"path"`
+	Directory  string                     `json:"directory,omitempty"`
 	Name       string                     `json:"name"`
 	SHA256     string                     `json:"sha256"`
+	Custom     bool                       `json:"custom,omitempty"`
 	Platforms  map[string]*platformHealth `json:"platforms"`
+}
+type catalogSummary struct {
+	Available   bool   `json:"available"`
+	Generation  string `json:"generation,omitempty"`
+	Repo        string `json:"repo,omitempty"`
+	Tag         string `json:"tag,omitempty"`
+	PublishedAt string `json:"publishedAt,omitempty"`
+	SyncedCount int    `json:"syncedCount"`
+	CustomCount int    `json:"customCount"`
+}
+
+func sourceTier(row sourceRow) int {
+	switch {
+	case row.Custom:
+		return 0
+	case row.Directory == "优质":
+		return 1
+	default:
+		return 2
+	}
 }
 
 func (h *Handler) overview(w http.ResponseWriter, r *http.Request) {
@@ -398,21 +427,55 @@ func (h *Handler) overview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows := []sourceRow{}
+	catalog := catalogSummary{}
 	warning := ""
-	snap, e := h.sources.Current()
-	if e != nil {
+	if h.sources == nil {
 		warning = "当前音源列表不可用，请先完成音源同步"
+	} else if snap, err := h.sources.Current(); err != nil {
+		warning = "当前音源列表不可用，请先完成音源同步或上传自定义音源"
 	} else {
+		catalog.Available = true
+		catalog.Generation = snap.Manifest.Generation
+		catalog.Repo = snap.Manifest.Repo
+		catalog.Tag = snap.Manifest.Tag
+		catalog.PublishedAt = snap.Manifest.PublishedAt
 		for _, f := range snap.Manifest.Files {
-			if strings.HasSuffix(strings.ToLower(f.Path), ".js") {
+			if strings.HasSuffix(strings.ToLower(f.Path), ".js") && f.Path != sources.RecommendedPath {
 				name := f.Path
+				dir := ""
 				if at := strings.LastIndex(name, "/"); at >= 0 {
+					dir = name[:at]
 					name = name[at+1:]
 				}
-				rows = append(rows, sourceRow{Generation: snap.Manifest.Generation, Path: f.Path, Name: strings.TrimSuffix(name, ".js"), SHA256: f.SHA256, Platforms: map[string]*platformHealth{}})
+				extLen := len(".js")
+				if len(name) <= extLen {
+					continue
+				}
+				isCustom := sources.IsCustomPath(f.Path)
+				if isCustom {
+					catalog.CustomCount++
+				} else {
+					catalog.SyncedCount++
+				}
+				rows = append(rows, sourceRow{
+					Generation: snap.Manifest.Generation,
+					Path:       f.Path,
+					Directory:  dir,
+					Name:       name[:len(name)-extLen],
+					SHA256:     f.SHA256,
+					Custom:     isCustom,
+					Platforms:  map[string]*platformHealth{},
+				})
 			}
 		}
 		snap.Close()
+		sort.SliceStable(rows, func(i, j int) bool {
+			ti, tj := sourceTier(rows[i]), sourceTier(rows[j])
+			if ti != tj {
+				return ti < tj
+			}
+			return rows[i].Path < rows[j].Path
+		})
 	}
 	lookup := map[string]*sourceRow{}
 	for i := range rows {
@@ -468,6 +531,11 @@ func (h *Handler) overview(w http.ResponseWriter, r *http.Request) {
 				health.Short++
 			case sourcecheck.OutcomeRecognized:
 				health.Recognized++
+				if !x.Duplicate && x.ElapsedMS > 0 {
+					health.elapsedSum += x.ElapsedMS
+					health.elapsedCount++
+					health.AvgElapsedMS = health.elapsedSum / health.elapsedCount
+				}
 			case sourcecheck.OutcomeUnverified:
 				health.Unverified++
 			default:
@@ -481,7 +549,7 @@ func (h *Handler) overview(w http.ResponseWriter, r *http.Request) {
 		}
 		warning += fmt.Sprintf("%d 份历史报告损坏或格式无效，未计入统计", skipped)
 	}
-	reply(w, 200, map[string]any{"sources": rows, "runs": history, "activeRunId": h.controller.ActiveID(), "warning": warning, "sampleVersion": sampleVersion})
+	reply(w, 200, map[string]any{"sources": rows, "catalog": catalog, "runs": history, "activeRunId": h.controller.ActiveID(), "warning": warning, "sampleVersion": sampleVersion})
 }
 
 func (h *Handler) recommendationHistory(w http.ResponseWriter, r *http.Request) {

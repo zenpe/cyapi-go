@@ -50,6 +50,10 @@ func TestSQLiteBackupRestoresCommittedData(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	customRes, e := manager.UpsertCustom(ctx, "private.js", []byte("// custom source backup fixture\n"), "")
+	if e != nil {
+		t.Fatal(e)
+	}
 	out := filepath.Join(root, "backup")
 	m, e := Run(ctx, db, Options{Output: out, Version: "test", Commit: "test", Manager: manager, SourcesDirectory: sourceRoot})
 	if e == nil {
@@ -66,8 +70,11 @@ func TestSQLiteBackupRestoresCommittedData(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if m.SourceFiles != 1 || m.SourcesGeneration != generation {
+		if m.SourceFiles != 2 || m.SourcesGeneration != customRes.Generation || m.CustomSourceFiles["private.js"] != customRes.Script.SHA256 {
 			t.Fatal(m)
+		}
+		if cCount, _, err := restoredManager.InspectCustom(ctx); err != nil || cCount != 1 {
+			t.Fatal("restored custom directory invalid", cCount, err)
 		}
 	}
 	if e != nil {
